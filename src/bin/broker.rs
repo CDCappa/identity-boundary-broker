@@ -983,7 +983,15 @@ fn contained_environment(base: &[(String, String)]) -> Result<Vec<(String, Strin
 fn spawn(b: &Backend, env: &[(String, String)]) -> io::Result<BackendProcess> {
     if let Some(container) = &b.container {
         let c = contain::spawn(container, &b.cfg.program, &b.cfg.args, env, &b.cwd)?;
-        return Ok(BackendProcess { process: c.process, pid: c.pid, stdin: Some(c.stdin), stdout: Some(c.stdout), stderr: Some(c.stderr) });
+        return Ok(BackendProcess {
+            process: c.process,
+            pid: c.pid,
+            stdin: Some(c.stdin),
+            stdout: Some(c.stdout),
+            stderr: Some(c.stderr),
+            desktop: c.desktop,
+            contained: true,
+        });
     }
     Command::new(&b.cfg.program)
         .args(&b.cfg.args)
@@ -1008,6 +1016,9 @@ struct BackendProcess {
     stdin: Option<File>,
     stdout: Option<File>,
     stderr: Option<File>,
+    /// The window station and desktop a contained backend started on, held until the session ends.
+    desktop: Option<contain::SessionDesktop>,
+    contained: bool,
 }
 
 impl BackendProcess {
@@ -1016,7 +1027,17 @@ impl BackendProcess {
         let stdin = child.stdin.take().map(|h| File::from(OwnedHandle::from(h)));
         let stdout = child.stdout.take().map(|h| File::from(OwnedHandle::from(h)));
         let stderr = child.stderr.take().map(|h| File::from(OwnedHandle::from(h)));
-        BackendProcess { process: OwnedHandle::from(child), pid, stdin, stdout, stderr }
+        BackendProcess { process: OwnedHandle::from(child), pid, stdin, stdout, stderr, desktop: None, contained: false }
+    }
+
+    /// The lifecycle log's note on where a contained backend started: its own desktop, or, in a test build with the
+    /// `no-desktop` feature, the service's. Empty for a backend that is not contained.
+    fn desktop_note(&self) -> String {
+        match (&self.desktop, self.contained) {
+            (Some(d), _) => format!(", desktop {}", d.name()),
+            (None, true) => ", desktop of the service (no-desktop test build)".to_string(),
+            (None, false) => String::new(),
+        }
     }
 
     fn handle(&self) -> HANDLE {
@@ -1398,7 +1419,12 @@ fn run_session(b: &Backend, pipe: &ServerPipe, session: u64, pid: Option<u32>, l
         return;
     }
     let mode_note = if b.env_write.is_some() { format!(", mode {}", mode.name()) } else { String::new() };
-    log.lifecycle(&format!("{} session {session}: client pid {who}, backend pid {}{mode_note}", b.path, child.pid));
+    log.lifecycle(&format!(
+        "{} session {session}: client pid {who}, backend pid {}{mode_note}{}",
+        b.path,
+        child.pid,
+        child.desktop_note()
+    ));
 
     let (stdin, stdout, stderr) = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
         (Some(i), Some(o), Some(e)) => (i, o, e),

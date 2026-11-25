@@ -45,13 +45,26 @@ impl Drop for Handle {
     }
 }
 
-/// Owns a security descriptor returned by `GetSecurityInfo`.
-struct Descriptor(*mut c_void);
+/// Owns a security descriptor allocated with `LocalAlloc`, by `GetSecurityInfo` or by an SDDL conversion.
+pub(crate) struct Descriptor(pub(crate) *mut c_void);
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0) };
     }
+}
+
+/// The self-relative security descriptor that `sddl` describes.
+pub(crate) fn descriptor_from_sddl(sddl: &str) -> Result<Descriptor, String> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    let text = wide(sddl);
+    let mut sd: *mut c_void = null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        return Err(format!("`{sddl}` is not a security descriptor (error {})", unsafe { GetLastError() }));
+    }
+    Ok(Descriptor(sd))
 }
 
 /// Checks one directory of the state tree: `read_dir_security`, then `judge`.

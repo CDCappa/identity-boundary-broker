@@ -12,6 +12,7 @@ description = "A Windows service that holds credentials for local MCP servers, r
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -26,11 +27,18 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
+
+[features]
+# A TEST build only: a contained backend starts on the service's own window station and desktop, as before the
+# per-session desktop existed. It exists so the same source can show what the per-session desktop changes; a release
+# is never built with it, and the service names it in every contained session's lifecycle line.
+no-desktop = []
 
 [profile.release]
 panic = "abort"

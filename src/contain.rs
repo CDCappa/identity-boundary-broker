@@ -10,6 +10,13 @@
 //!
 //! The environment block is exactly the one the caller gives. `CreateProcessW` refuses an AppContainer child whose
 //! block lacks `LOCALAPPDATA` (error 203), and Windows then adds `TEMP` and `TMP` inside the container's own folder.
+//!
+//! Each contained process starts on a desktop made for it alone (`SessionDesktop`). A program that loads `user32.dll`
+//! connects to the window station and desktop it started on while that DLL initializes, and the service's own desktop
+//! names no package in its DACL, so on it such a program ends at once with `0xC0000142` (STATUS_DLL_INIT_FAILED): node
+//! and CPython's extension modules do, a static program importing no `user32.dll` does not. The new desktop's DACL
+//! names the one package SID of the session with `DESKTOP_PACKAGE_RIGHTS`, and it closes when the session's
+//! `Contained` drops.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,7 +29,8 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, SetHandleInformation, ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    CloseHandle, LocalFree, SetHandleInformation, SetLastError, ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::Isolation::{
@@ -31,7 +39,11 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     DeriveCapabilitySidsFromName, FreeSid, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
 };
+use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CreateDesktopExW, GetProcessWindowStation, GetUserObjectInformationW, HDESK, UOI_NAME,
+};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -240,19 +252,221 @@ pub fn delete_profile(name: &str) -> Result<(), String> {
     Err(format!("AppContainer profile {name}: DeleteAppContainerProfile 0x{hr:08X}"))
 }
 
-/// A backend started inside its container: its process, its pid, and the service's ends of its three streams.
+// The window station and desktop access rights, by their Windows names.
+pub const WINSTA_ENUMDESKTOPS: u32 = 0x0001;
+pub const WINSTA_READATTRIBUTES: u32 = 0x0002;
+pub const WINSTA_ACCESSCLIPBOARD: u32 = 0x0004;
+pub const WINSTA_CREATEDESKTOP: u32 = 0x0008;
+pub const WINSTA_WRITEATTRIBUTES: u32 = 0x0010;
+pub const WINSTA_ACCESSGLOBALATOMS: u32 = 0x0020;
+pub const WINSTA_EXITWINDOWS: u32 = 0x0040;
+pub const WINSTA_ENUMERATE: u32 = 0x0100;
+pub const WINSTA_READSCREEN: u32 = 0x0200;
+pub const DESKTOP_READOBJECTS: u32 = 0x0001;
+pub const DESKTOP_CREATEWINDOW: u32 = 0x0002;
+pub const DESKTOP_CREATEMENU: u32 = 0x0004;
+pub const DESKTOP_HOOKCONTROL: u32 = 0x0008;
+pub const DESKTOP_JOURNALRECORD: u32 = 0x0010;
+pub const DESKTOP_JOURNALPLAYBACK: u32 = 0x0020;
+pub const DESKTOP_ENUMERATE: u32 = 0x0040;
+pub const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
+pub const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+const READ_CONTROL: u32 = 0x0002_0000;
+
+/// Every right a window station's DACL may name, by its Windows name.
+pub const WINSTA_RIGHT_NAMES: [(u32, &str); 9] = [
+    (WINSTA_ENUMDESKTOPS, "WINSTA_ENUMDESKTOPS"),
+    (WINSTA_READATTRIBUTES, "WINSTA_READATTRIBUTES"),
+    (WINSTA_ACCESSCLIPBOARD, "WINSTA_ACCESSCLIPBOARD"),
+    (WINSTA_CREATEDESKTOP, "WINSTA_CREATEDESKTOP"),
+    (WINSTA_WRITEATTRIBUTES, "WINSTA_WRITEATTRIBUTES"),
+    (WINSTA_ACCESSGLOBALATOMS, "WINSTA_ACCESSGLOBALATOMS"),
+    (WINSTA_EXITWINDOWS, "WINSTA_EXITWINDOWS"),
+    (WINSTA_ENUMERATE, "WINSTA_ENUMERATE"),
+    (WINSTA_READSCREEN, "WINSTA_READSCREEN"),
+];
+
+/// Every right a desktop's DACL may name, by its Windows name.
+pub const DESKTOP_RIGHT_NAMES: [(u32, &str); 9] = [
+    (DESKTOP_READOBJECTS, "DESKTOP_READOBJECTS"),
+    (DESKTOP_CREATEWINDOW, "DESKTOP_CREATEWINDOW"),
+    (DESKTOP_CREATEMENU, "DESKTOP_CREATEMENU"),
+    (DESKTOP_HOOKCONTROL, "DESKTOP_HOOKCONTROL"),
+    (DESKTOP_JOURNALRECORD, "DESKTOP_JOURNALRECORD"),
+    (DESKTOP_JOURNALPLAYBACK, "DESKTOP_JOURNALPLAYBACK"),
+    (DESKTOP_ENUMERATE, "DESKTOP_ENUMERATE"),
+    (DESKTOP_WRITEOBJECTS, "DESKTOP_WRITEOBJECTS"),
+    (DESKTOP_SWITCHDESKTOP, "DESKTOP_SWITCHDESKTOP"),
+];
+
+/// The rights a session's package may never hold on its desktop: hooking other threads, recording or playing back
+/// input, and switching the visible desktop.
+pub const DESKTOP_NEVER: u32 = DESKTOP_HOOKCONTROL | DESKTOP_JOURNALRECORD | DESKTOP_JOURNALPLAYBACK | DESKTOP_SWITCHDESKTOP;
+
+/// The rights the session's package holds on its own desktop: the least with which `user32.dll` initializes. Measured
+/// by `measure_the_package_rights` with node 24 and with `where.exe`: without either right the program ends with
+/// `0xC0000142`, and `DESKTOP_CREATEWINDOW`, `DESKTOP_CREATEMENU` and `DESKTOP_ENUMERATE` change nothing. The test
+/// `the_package_rights_are_the_least_that_start_a_user32_program` holds it.
+pub const DESKTOP_PACKAGE_RIGHTS: u32 = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS;
+
+/// The names of the rights in `mask`, joined by `|`, or `none`.
+pub fn right_names(mask: u32, names: &[(u32, &str)]) -> String {
+    let named: Vec<&str> = names.iter().filter(|(bit, _)| mask & bit != 0).map(|(_, n)| *n).collect();
+    let rest = mask & !names.iter().fold(0, |acc, (bit, _)| acc | bit);
+    let mut out = if named.is_empty() { "none".to_string() } else { named.join("|") };
+    if rest != 0 {
+        out.push_str(&format!("|0x{rest:x}"));
+    }
+    out
+}
+
+/// The desktop heap of a session's desktop, in KB. A desktop of the service's non-interactive station otherwise takes
+/// the size the machine's `SharedSection` setting gives, drawn from the small session-0 pool (KB 184802), so the
+/// broker fixes its own. node and `where.exe` start with it; `many_sessions_start_at_once` holds eight at once.
+const DESKTOP_HEAP_KB: u32 = 512;
+
+/// A desktop made for one contained session, on the window station of the process that makes it, closed when it drops.
+/// Its DACL names SYSTEM, the account that made it, and the session's package SID with the rights it was made with;
+/// no other package SID, neither `ALL APPLICATION PACKAGES` nor `ALL RESTRICTED APPLICATION PACKAGES`. Its name is
+/// `ibb-` and 128 random bits, so nothing a caller sends reaches it.
+///
+/// The window station is the process's own and not one per session, because Windows lets only a member of
+/// Administrators name a window station, and an unnamed one is the logon session's, which every session of the
+/// service shares (`CreateWindowStationW`, parameter `lpwinsta`).
+pub struct SessionDesktop {
+    desktop: HDESK,
+    /// `<station>\<desktop>`, the form `STARTUPINFOW.lpDesktop` takes.
+    name: String,
+}
+
+// The handle is only closed, once, in `drop`; a desktop handle is not bound to a thread.
+unsafe impl Send for SessionDesktop {}
+
+impl SessionDesktop {
+    /// Makes a desktop for the package `container` on the calling process's window station, granting the package
+    /// `desktop_rights`. Refuses any right in `DESKTOP_NEVER`, and a name that already exists.
+    pub fn new(container: &ContainerSid, desktop_rights: u32) -> Result<SessionDesktop, String> {
+        if desktop_rights & DESKTOP_NEVER != 0 {
+            return Err(format!(
+                "a session's package may not hold {}",
+                right_names(desktop_rights & DESKTOP_NEVER, &DESKTOP_RIGHT_NAMES)
+            ));
+        }
+        let package = container.to_string_form()?;
+        let creator = crate::sid_to_string(&crate::token_user_sid()?);
+        let mut random = [0u8; 16];
+        let status = unsafe { BCryptGenRandom(null_mut(), random.as_mut_ptr(), random.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status != 0 {
+            return Err(format!("BCryptGenRandom failed (0x{status:08x})"));
+        }
+        let desktop_name = format!("ibb-{}", crate::digest::to_hex(&random));
+        let station = process_station_name()?;
+
+        let sd = crate::tree::descriptor_from_sddl(&session_sddl(&creator, &package, desktop_rights))?;
+        let sa = attributes(&sd);
+        let d = wide(&desktop_name);
+        // A successful create does not clear the last error, so a stale `ERROR_ALREADY_EXISTS` is cleared first.
+        unsafe { SetLastError(0) };
+        // The service's own handle asks for `DESKTOP_CREATEWINDOW`: measured on this build, a create asking for less
+        // (`READ_CONTROL`, `DESKTOP_READOBJECTS`, `DESKTOP_ENUMERATE`...) fails with error 8, not an access error.
+        let access = DESKTOP_CREATEWINDOW | READ_CONTROL;
+        let desktop = unsafe { CreateDesktopExW(d.as_ptr(), null(), null(), 0, access, &sa, DESKTOP_HEAP_KB, null()) };
+        let error = io::Error::last_os_error();
+        if desktop.is_null() {
+            return Err(format!("CreateDesktopExW {station}\\{desktop_name}: {error}"));
+        }
+        let made = SessionDesktop { desktop, name: format!("{station}\\{desktop_name}") };
+        // CreateDesktopExW opens a desktop that already has the name, with that desktop's DACL, and says so only here.
+        if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(format!("CreateDesktopExW {}: the desktop already existed", made.name));
+        }
+        Ok(made)
+    }
+
+    /// `<station>\<desktop>`, for `lpDesktop` and for the lifecycle log.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The desktop's handle, for a test that reads its DACL.
+    #[cfg(test)]
+    fn desktop_handle(&self) -> HDESK {
+        self.desktop
+    }
+}
+
+impl Drop for SessionDesktop {
+    fn drop(&mut self) {
+        unsafe { CloseDesktop(self.desktop) };
+    }
+}
+
+/// The name of the calling process's window station.
+fn process_station_name() -> Result<String, String> {
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() {
+        return Err(format!("GetProcessWindowStation: {}", io::Error::last_os_error()));
+    }
+    let mut buffer = [0u16; 256];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(station as HANDLE, UOI_NAME, buffer.as_mut_ptr() as *mut c_void, size_of_val(&buffer) as u32, &mut needed)
+    };
+    if ok == 0 {
+        return Err(format!("GetUserObjectInformationW (window station name): {}", io::Error::last_os_error()));
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let name = String::from_utf16(&buffer[..len]).map_err(|e| format!("the window station's name: {e}"))?;
+    if name.is_empty() || name.contains('\\') {
+        return Err(format!("the window station's name `{name}` cannot form a desktop path"));
+    }
+    Ok(name)
+}
+
+/// The DACL of a session's desktop: full control to SYSTEM and to the account that makes it, `rights` to the session's
+/// package, and nothing else. Protected, so nothing is inherited.
+fn session_sddl(creator: &str, package: &str, rights: u32) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{creator})(A;;0x{rights:x};;;{package})")
+}
+
+fn attributes(sd: &crate::tree::Descriptor) -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 }
+}
+
+/// A backend started inside its container: its process, its pid, the service's ends of its three streams, and the
+/// desktop it started on, which closes when this drops. `desktop` is `None` only in a test build
+/// with the `no-desktop` feature.
 pub struct Contained {
     pub process: OwnedHandle,
     pub pid: u32,
     pub stdin: File,
     pub stdout: File,
     pub stderr: File,
+    pub desktop: Option<SessionDesktop>,
 }
 
-/// Starts `program` with `args` inside the LPAC container `container`, with exactly the environment `env`, in `cwd`.
-/// `program` is an absolute path and is never searched for.
+/// Starts `program` with `args` inside the LPAC container `container`, with exactly the environment `env`, in `cwd`,
+/// on a window station and desktop made for this process alone. `program` is an absolute path and is never searched
+/// for.
 pub fn spawn(
     container: &ContainerSid,
+    program: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+) -> io::Result<Contained> {
+    let desktop = if cfg!(feature = "no-desktop") {
+        None
+    } else {
+        Some(SessionDesktop::new(container, DESKTOP_PACKAGE_RIGHTS).map_err(io::Error::other)?)
+    };
+    spawn_on(container, desktop, program, args, env, cwd)
+}
+
+/// `spawn` on the desktop `desktop`, or on the service's own when it is `None`.
+fn spawn_on(
+    container: &ContainerSid,
+    desktop: Option<SessionDesktop>,
     program: &Path,
     args: &[String],
     env: &[(String, String)],
@@ -295,6 +509,10 @@ pub fn spawn(
     si.StartupInfo.hStdOutput = handles[1];
     si.StartupInfo.hStdError = handles[2];
     si.lpAttributeList = list.ptr();
+    let mut desktop_name = desktop.as_ref().map(|d| wide(d.name()));
+    if let Some(name) = desktop_name.as_mut() {
+        si.StartupInfo.lpDesktop = name.as_mut_ptr();
+    }
 
     let application = os_wide(program.as_os_str());
     let mut command_line = wide(&command_line(program, args));
@@ -327,6 +545,7 @@ pub fn spawn(
         stdin: File::from(parent_in),
         stdout: File::from(parent_out),
         stderr: File::from(parent_err),
+        desktop,
     })
 }
 
@@ -738,6 +957,148 @@ mod tests {
         let (code, out) = run("ibb-contain-test-echo", &["/d", "/c", "echo contained"]);
         assert_eq!(code, 0);
         assert_eq!(out.trim(), "contained");
+    }
+
+    /// Starts `program` contained in a fresh profile, on its own desktop with `rights` or on the caller's desktop when
+    /// `rights` is `None`, and returns its exit code.
+    fn exit_code(profile: &str, program: &Path, args: &[&str], rights: Option<u32>) -> u32 {
+        let sid = ensure_profile(profile).unwrap();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let desktop = rights.map(|d| SessionDesktop::new(&sid, d).unwrap());
+        let c = spawn_on(&sid, desktop, program, &args, &base_env(), &std::env::temp_dir()).unwrap();
+        drop(c.stdin);
+        let code = wait_exit_code(&c.process).unwrap();
+        drop(c.desktop);
+        delete_profile(profile).unwrap();
+        code
+    }
+
+    /// The ACEs of a window station's or desktop's DACL.
+    fn window_aces(handle: HANDLE) -> Vec<Ace> {
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_WINDOW_OBJECT};
+        use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(handle, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl, null_mut(), &mut sd)
+        };
+        assert_eq!(rc, 0, "GetSecurityInfo");
+        let _sd = crate::tree::Descriptor(sd);
+        unsafe { crate::acl::read_acl(dacl) }.unwrap().unwrap()
+    }
+
+    /// `where.exe` imports `user32.dll`, so it starts only where the window station and desktop let it connect.
+    fn user32_program() -> PathBuf {
+        system("where.exe")
+    }
+
+    #[test]
+    fn the_session_dacl_names_the_one_package_and_nothing_else() {
+        let sid = ensure_profile("ibb-contain-test-dacl").unwrap();
+        let package = sid.to_string_form().unwrap();
+        let creator = crate::sid_to_string(&crate::token_user_sid().unwrap());
+        let d = SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS).unwrap();
+        let aces = window_aces(d.desktop_handle() as HANDLE);
+        let sids: Vec<&str> = aces.iter().map(|a| a.sid.as_str()).collect();
+        assert_eq!(sids, ["S-1-5-18", creator.as_str(), package.as_str()], "{aces:?}");
+        assert!(aces.iter().all(|a| a.allows && !a.inherited));
+        assert_eq!(aces[2].mask, DESKTOP_PACKAGE_RIGHTS);
+        let (station, desktop) = d.name().split_once('\\').unwrap();
+        assert_eq!(station, process_station_name().unwrap());
+        assert!(desktop.starts_with("ibb-") && desktop.len() == "ibb-".len() + 32, "{desktop}");
+        drop(d);
+        delete_profile("ibb-contain-test-dacl").unwrap();
+    }
+
+    #[test]
+    fn the_forbidden_rights_are_refused_and_never_granted() {
+        assert_eq!(DESKTOP_PACKAGE_RIGHTS & DESKTOP_NEVER, 0);
+        let sid = derive_sid("ibb.contain-test-never").unwrap();
+        for d in [DESKTOP_HOOKCONTROL, DESKTOP_JOURNALRECORD, DESKTOP_JOURNALPLAYBACK, DESKTOP_SWITCHDESKTOP] {
+            let e = SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS | d).err().unwrap();
+            assert!(e.contains("may not hold"), "{e}");
+        }
+    }
+
+    #[test]
+    fn each_session_gets_its_own_desktop() {
+        let sid = derive_sid("ibb.contain-test-own").unwrap();
+        let a = SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS).unwrap();
+        let b = SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS).unwrap();
+        assert_ne!(a.name(), b.name());
+    }
+
+    /// The caller's desktop is no negative control here: an interactive `WinSta0\Default` grants `ALL RESTRICTED
+    /// APPLICATION PACKAGES`, which an LPAC token honours. The negative controls are the own desktop with a right less.
+    #[test]
+    fn the_package_rights_are_the_least_that_start_a_user32_program() {
+        let run = |rights: u32| exit_code("ibb-contain-test-user32", &user32_program(), &["/?"], Some(rights));
+        assert_eq!(run(DESKTOP_PACKAGE_RIGHTS), 0);
+        assert_eq!(run(0), 0xC000_0142);
+        for (bit, name) in DESKTOP_RIGHT_NAMES.iter().filter(|(b, _)| DESKTOP_PACKAGE_RIGHTS & b != 0) {
+            assert_eq!(run(DESKTOP_PACKAGE_RIGHTS & !bit), 0xC000_0142, "without {name}");
+        }
+    }
+
+    /// More sessions at once than the release's default `max-sessions` (4), every desktop made before any program
+    /// starts, so the last program starts while all the others' desktops hold their heap.
+    #[test]
+    fn many_sessions_start_at_once() {
+        const SESSIONS: usize = 8;
+        let sid = ensure_profile("ibb-contain-test-many").unwrap();
+        let desktops: Vec<SessionDesktop> = (0..SESSIONS).map(|_| SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS).unwrap()).collect();
+        let args = vec!["/?".to_string()];
+        let started: Vec<Contained> = desktops
+            .into_iter()
+            .map(|d| spawn_on(&sid, Some(d), &user32_program(), &args, &base_env(), &std::env::temp_dir()).unwrap())
+            .collect();
+        let codes: Vec<u32> = started.iter().map(|c| wait_exit_code(&c.process).unwrap()).collect();
+        drop(started);
+        delete_profile("ibb-contain-test-many").unwrap();
+        assert_eq!(codes, [0; SESSIONS], "{codes:x?}");
+    }
+
+    #[test]
+    fn the_names_read_back() {
+        assert_eq!(right_names(0, &WINSTA_RIGHT_NAMES), "none");
+        assert_eq!(right_names(DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, &DESKTOP_RIGHT_NAMES), "DESKTOP_READOBJECTS|DESKTOP_WRITEOBJECTS");
+        assert_eq!(right_names(0x8000_0001, &WINSTA_RIGHT_NAMES), "WINSTA_ENUMDESKTOPS|0x80000000");
+    }
+
+    /// The measurement behind the two rights constants, run by hand: `cargo test -- --ignored --nocapture measure`.
+    /// `IBB_MEASURE_PROGRAM` names a program to measure instead of `where.exe`, in a folder its package can read, and
+    /// `IBB_MEASURE_ARGS` its arguments separated by `|`. It prints the caller's window station DACL by name, the
+    /// program's exit code on the caller's desktop, on its own desktop with no rights and with every right outside
+    /// `DESKTOP_NEVER`, and then removes each right that the program does not need, one at a time, and prints what is
+    /// left by name.
+    #[test]
+    #[ignore]
+    fn measure_the_package_rights() {
+        let program = std::env::var("IBB_MEASURE_PROGRAM").map(PathBuf::from).unwrap_or_else(|_| user32_program());
+        let args_text = std::env::var("IBB_MEASURE_ARGS").unwrap_or_else(|_| "/?".to_string());
+        let args: Vec<&str> = args_text.split('|').filter(|a| !a.is_empty()).collect();
+        let all = DESKTOP_RIGHT_NAMES.iter().fold(0, |a, (b, _)| a | b) & !DESKTOP_NEVER;
+        let run = |r: Option<u32>| exit_code("ibb-contain-measure", &program, &args, r);
+        println!("window station {}:", process_station_name().unwrap());
+        for ace in window_aces(unsafe { GetProcessWindowStation() } as HANDLE) {
+            println!("  {} {} {}", if ace.allows { "allow" } else { "deny" }, ace.sid, right_names(ace.mask, &WINSTA_RIGHT_NAMES));
+        }
+        println!("program {} {:?}", program.display(), args);
+        println!("caller's desktop: {:#x}", run(None));
+        println!("own desktop, no rights: {:#x}", run(Some(0)));
+        let ok = run(Some(all));
+        println!("own desktop, every allowed right: {ok:#x}");
+        assert_eq!(ok, 0, "the program does not start even with every allowed right");
+        let mut d = all;
+        for (bit, name) in DESKTOP_RIGHT_NAMES.iter().filter(|(b, _)| all & b != 0) {
+            let code = run(Some(d & !bit));
+            println!("  without {name}: {code:#x}");
+            if code == 0 {
+                d &= !bit;
+            }
+        }
+        println!("minimum: desktop {}", right_names(d, &DESKTOP_RIGHT_NAMES));
+        println!("minimum re-run: {:#x}", run(Some(d)));
     }
 
     #[test]
