@@ -8,6 +8,7 @@ pub mod armctl;
 pub mod b64;
 pub mod clock;
 pub mod config;
+pub mod contain;
 pub mod digest;
 pub mod framing;
 pub mod genkeys;

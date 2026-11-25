@@ -47,7 +47,7 @@ use identity_boundary_broker::jsonrpc::{error_response, inspect, quote};
 use identity_boundary_broker::policy::Decision;
 use identity_boundary_broker::redact::{redact, withheld_by, withheld_values, MIN_SECRET_LEN};
 use identity_boundary_broker::arm::{self, ArmState, Mode, CONTROL_ARM, CONTROL_DISARM};
-use identity_boundary_broker::{armctl, genkeys, install, rules, stage, tree};
+use identity_boundary_broker::{armctl, contain, genkeys, install, rules, stage, tree};
 use identity_boundary_broker::{
     account_sid, known_folder, pipe_path, service_account, sid_from_string, sid_to_string, system_path, token_user_sid,
     wide, AGENT_CLIENT_GRANT, CLIENT_GRANT, NAME,
@@ -86,8 +86,8 @@ use windows_sys::Win32::System::Services::{
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetExitCodeProcess, SetEvent, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
+    CreateEventW, GetCurrentProcess, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_NO_WINDOW, INFINITE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::Shell::{
@@ -993,16 +993,11 @@ impl BackendProcess {
 
     /// Waits for the process to exit and describes how it ended, for the lifecycle log.
     fn wait(&self) -> String {
-        unsafe {
-            if WaitForSingleObject(self.handle(), INFINITE) != WAIT_OBJECT_0 {
-                return format!("wait failed (error {})", GetLastError());
-            }
-            let mut code = 0u32;
-            if GetExitCodeProcess(self.handle(), &mut code) == 0 {
-                return format!("exit code unreadable (error {})", GetLastError());
-            }
+        match contain::wait_exit_code(&self.process) {
             // An NTSTATUS such as 0xC0000135 reads as one in hex; an ordinary exit code reads as a number.
-            if code >= 0x8000_0000 { format!("exit code: {code:#x}") } else { format!("exit code: {code}") }
+            Ok(code) if code >= 0x8000_0000 => format!("exit code: {code:#x}"),
+            Ok(code) => format!("exit code: {code}"),
+            Err(e) => format!("exit code unreadable ({e})"),
         }
     }
 }
