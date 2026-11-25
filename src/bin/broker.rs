@@ -26,12 +26,12 @@
 //! clock; `<state>\status\<backend>.json` shows the mode to the client user.
 
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,8 +86,8 @@ use windows_sys::Win32::System::Services::{
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-    CREATE_NO_WINDOW, INFINITE,
+    CreateEventW, GetCurrentProcess, GetExitCodeProcess, SetEvent, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::Shell::{
@@ -942,7 +942,7 @@ fn built_environment() -> Result<(Vec<(String, String)>, PathBuf), String> {
     Ok((env, profile))
 }
 
-fn spawn(b: &Backend, env: &[(String, String)]) -> io::Result<Child> {
+fn spawn(b: &Backend, env: &[(String, String)]) -> io::Result<BackendProcess> {
     Command::new(&b.cfg.program)
         .args(&b.cfg.args)
         .env_clear()
@@ -953,6 +953,53 @@ fn spawn(b: &Backend, env: &[(String, String)]) -> io::Result<Child> {
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
+        .map(BackendProcess::from_child)
+}
+
+/// A started backend: its process handle, its pid and the three ends of its standard streams. Every way a backend
+/// can start produces one, so the session code never depends on how the process was created. `std::process::Child`
+/// cannot be this type, because a backend started with process attributes (an AppContainer, a handle list) is
+/// created by `CreateProcessW` directly: the stable `Command` takes no attribute list.
+struct BackendProcess {
+    process: OwnedHandle,
+    pid: u32,
+    stdin: Option<File>,
+    stdout: Option<File>,
+    stderr: Option<File>,
+}
+
+impl BackendProcess {
+    fn from_child(mut child: Child) -> Self {
+        let pid = child.id();
+        let stdin = child.stdin.take().map(|h| File::from(OwnedHandle::from(h)));
+        let stdout = child.stdout.take().map(|h| File::from(OwnedHandle::from(h)));
+        let stderr = child.stderr.take().map(|h| File::from(OwnedHandle::from(h)));
+        BackendProcess { process: OwnedHandle::from(child), pid, stdin, stdout, stderr }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.process.as_raw_handle() as HANDLE
+    }
+
+    /// Ends the process. A process that has already exited makes this fail, which is not an error here.
+    fn kill(&self) {
+        unsafe { TerminateProcess(self.handle(), 1) };
+    }
+
+    /// Waits for the process to exit and describes how it ended, for the lifecycle log.
+    fn wait(&self) -> String {
+        unsafe {
+            if WaitForSingleObject(self.handle(), INFINITE) != WAIT_OBJECT_0 {
+                return format!("wait failed (error {})", GetLastError());
+            }
+            let mut code = 0u32;
+            if GetExitCodeProcess(self.handle(), &mut code) == 0 {
+                return format!("exit code unreadable (error {})", GetLastError());
+            }
+            // An NTSTATUS such as 0xC0000135 reads as one in hex; an ordinary exit code reads as a number.
+            if code >= 0x8000_0000 { format!("exit code: {code:#x}") } else { format!("exit code: {code}") }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -1307,20 +1354,20 @@ fn run_session(b: &Backend, pipe: &ServerPipe, session: u64, pid: Option<u32>, l
             return;
         }
     };
-    if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } == 0 {
+    if unsafe { AssignProcessToJobObject(job.0, child.handle()) } == 0 {
         log.lifecycle(&format!("{} session {session}: cannot place the backend in its job; ended", b.path));
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill();
+        child.wait();
         return;
     }
     let mode_note = if b.env_write.is_some() { format!(", mode {}", mode.name()) } else { String::new() };
-    log.lifecycle(&format!("{} session {session}: client pid {who}, backend pid {}{mode_note}", b.path, child.id()));
+    log.lifecycle(&format!("{} session {session}: client pid {who}, backend pid {}{mode_note}", b.path, child.pid));
 
     let (stdin, stdout, stderr) = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
         (Some(i), Some(o), Some(e)) => (i, o, e),
         _ => {
             job.terminate();
-            let _ = child.wait();
+            child.wait();
             return;
         }
     };
@@ -1336,7 +1383,7 @@ fn run_session(b: &Backend, pipe: &ServerPipe, session: u64, pid: Option<u32>, l
         done.set();
         job.terminate();
     });
-    let status = child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
+    let status = child.wait();
     log.lifecycle(&format!("{} session {session}: ended, backend {status}", b.path));
 }
 
@@ -1349,7 +1396,7 @@ fn pump_to_backend(
     writes: &Mutex<()>,
     session: u64,
     pid: Option<u32>,
-    mut stdin: ChildStdin,
+    mut stdin: File,
     log: &Log,
 ) {
     let mut reader = BufReader::with_capacity(CHUNK, PipeReader { pipe, abort: done.0 });
