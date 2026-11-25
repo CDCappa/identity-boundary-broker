@@ -952,7 +952,10 @@ function Test-SamePath([string]$A, [string]$B) { [string]::Equals($A, $B, [Strin
 # Their content is not judged again here: they were judged by the library of their own day when they were
 # installed, and today's library describes what a NEW generation must look like, not what serves. Their presence still
 # counts for every structural rule below. Pass nothing and every file is judged against the library.
-function Get-BrokerAmbitRefusals([hashtable]$Files, $Roots, [string[]]$ManifestPaths = @(), [string[]]$Copied = @()) {
+#
+# $Packaged names the backends that ship as optional packages beside this source: each may be absent from it, because
+# the generator judged the core and every package together before it moved them out.
+function Get-BrokerAmbitRefusals([hashtable]$Files, $Roots, [string[]]$ManifestPaths = @(), [string[]]$Copied = @(), [string[]]$Packaged = @()) {
   $out = [Collections.Generic.List[string]]::new()
   $copy = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($c in $Copied) { [void]$copy.Add($c) }
@@ -968,7 +971,7 @@ function Get-BrokerAmbitRefusals([hashtable]$Files, $Roots, [string[]]$ManifestP
     if ($b -ceq $BrokerProbeBackend -or $BrokerSshAgentBackends -ccontains $b -or $BrokerApiKeyBackendNames -ccontains $b -or $BrokerPythonProgramNames -ccontains $b -or $BrokerNodeProgramNames -ccontains $b) { continue }
     if (-not $BrokerAmbits.Contains($b)) { $out.Add("backends\$b.conf: ese backend no esta en la tabla de ambitos") }
   }
-  foreach ($b in $BrokerAmbits.Keys) { if (-not $confs.ContainsKey($b)) { $out.Add("backends\$b.conf: falta en la fuente") } }
+  foreach ($b in $BrokerAmbits.Keys) { if (-not $confs.ContainsKey($b) -and $Packaged -cnotcontains $b) { $out.Add("backends\$b.conf: falta en la fuente") } }
   # Each ssh-agent backend is optional like a Python program: the service stops when one of its imported seeds is missing, so it
   # goes in with the elevated seed import (a generated key needs none). Present, its conf is the one generated from its own table,
   # and it has no parameter file and no folder.
@@ -1168,7 +1171,7 @@ function Test-BrokerSourceLoad([string]$Source, [string]$BrokerExe, $Roots = (Ge
 # library too. An absent or empty list judges every file against the library.
 # The list is written from an agent seat, which is why every one of those failures is a refusal and never a pass.
 # Returns @{ ManifestSha256; Files (rel -> sha256); Copied; SecretLines; Refusals }.
-function Test-BrokerInstallSource([string]$Source, $Roots = (Get-BrokerRoots), [string[]]$Copied = @()) {
+function Test-BrokerInstallSource([string]$Source, $Roots = (Get-BrokerRoots), [string[]]$Copied = @(), [string[]]$Packaged = @()) {
   $manifestPath = Join-Path $Source 'SHA256SUMS'
   $mbytes = [IO.File]::ReadAllBytes($manifestPath)
   $msha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($mbytes))
@@ -1199,7 +1202,7 @@ function Test-BrokerInstallSource([string]$Source, $Roots = (Get-BrokerRoots), [
     if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$files[$key[0]], [byte[]]$ibytes)) { $refusals.Add("${rel}: figura como copiado pero difiere de $installed"); continue }
     $equalCopies.Add($key[0])
   }
-  foreach ($r in (Get-BrokerAmbitRefusals $files $Roots $paths.ToArray() $equalCopies.ToArray())) { $refusals.Add($r) }
+  foreach ($r in (Get-BrokerAmbitRefusals $files $Roots $paths.ToArray() $equalCopies.ToArray() $Packaged)) { $refusals.Add($r) }
   # Each one-key backend's tree is its one program at its pin. A tree COPIED from the install is left to `backend add`.
   foreach ($pins in $BrokerApiKeyBackends) {
     $kConf = "backends\$($pins.Backend).conf"

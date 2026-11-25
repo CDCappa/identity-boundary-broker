@@ -125,6 +125,9 @@ fn main() -> ExitCode {
         ["backend", "add", "--source", dir, "--manifest-sha256", hash, "--backend", b, "--replace"] => {
             install::backend_add(Path::new(dir), hash, b, true)
         }
+        ["backend", "add", "--package", dir, "--manifest-sha256", hash, "--backend", b] => {
+            install::backend_add_package(Path::new(dir), hash, b)
+        }
         ["backend", "login", "--backend", b, "--creds", creds] => install::backend_login(b, Path::new(creds)),
         ["backend", "enable", "--backend", b] => install::backend_enable(b),
         ["backend", "remove", "--backend", b] => install::backend_remove(b),
@@ -149,6 +152,10 @@ fn main() -> ExitCode {
             println!("{}", Path::new(dir).join(install::MANIFEST).display());
             println!("manifest SHA-256: {hash}");
         }),
+        ["manifest", dir, "--package", b] => install::write_package_manifest(Path::new(dir), b).map(|hash| {
+            println!("{}", Path::new(dir).join(install::MANIFEST).display());
+            println!("package manifest SHA-256: {hash}");
+        }),
         ["rules", "install", "--backend", backend, "--source", file, "--sha256", hash] => {
             rules::install(backend, Path::new(file), hash).map(|placed| println!("rules placed: {}", placed.display()))
         }
@@ -165,11 +172,15 @@ fn main() -> ExitCode {
             eprintln!("                               backend's own modules from <folder> beside its interpreter, and");
             eprintln!("                               the lock's wheels that no index serves from the --wheels folder");
             eprintln!("  broker manifest <dir>        write <dir>\\{} and print the hash install asks for", install::MANIFEST);
+            eprintln!("  broker manifest <dir> --package <name>   the same for one backend's package");
             eprintln!("  broker install --source <dir> --manifest-sha256 <hash> [--client-sid <sid>]   (elevated)");
             eprintln!("                               the client is the elevating user, or the account ibb-setup derived");
             eprintln!("  broker backend add --source <dir> --manifest-sha256 <hash> --backend <name> [--replace]   (elevated)");
             eprintln!("                               one backend of a checked source into <install>\\pending\\; with");
             eprintln!("                               --replace, a new copy of a SERVING backend, and only of one");
+            eprintln!("  broker backend add --package <dir> --manifest-sha256 <hash> --backend <name>   (elevated)");
+            eprintln!("                               one optional backend shipped as its own package; never a");
+            eprintln!("                               replace, and refused if it names a secret another backend holds");
             eprintln!("  broker backend login --backend <name> --creds <dir>      (elevated)");
             eprintln!("                               the pending backend's session_login, in this console");
             eprintln!("  broker backend enable --backend <name>                   (elevated)");

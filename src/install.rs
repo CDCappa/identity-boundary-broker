@@ -209,6 +209,60 @@ fn parse_entry(path: &str) -> Option<Entry> {
 /// `backends\<backend>\<path>`, one named twice in any letter case, or a `.json` with no `.conf` of its backend, is an
 /// error.
 pub fn parse_manifest(text: &str) -> Result<Vec<([u8; 32], Entry)>, String> {
+    let out = parse_manifest_lines(text)?;
+    if !out.iter().any(|(_, e)| *e == Entry::Relay) {
+        return Err(format!("the manifest does not name {RELAY}"));
+    }
+    if !out.iter().any(|(_, e)| matches!(e, Entry::Backend(_))) {
+        return Err("the manifest names no backend".into());
+    }
+    require_conf_per_params(&out)?;
+    Ok(out)
+}
+
+/// Parses a PACKAGE manifest: one optional backend shipped beside a release, added after install by
+/// `backend add --package`. It is an allowlist: every line is `backends\<backend>.conf`, `backends\<backend>.json` or a
+/// file under `backends\<backend>\`, the conf is named once, and any other path is an error, the relay and a path that
+/// belongs to no backend included. A package carries a change to nothing else.
+pub fn parse_package_manifest(text: &str, backend: &str) -> Result<Vec<([u8; 32], Entry)>, String> {
+    if !is_valid_backend(backend) {
+        return Err(format!("`{backend}` is not a valid backend name"));
+    }
+    let out = parse_manifest_lines(text)?;
+    for (_, e) in &out {
+        let own = match e {
+            Entry::Backend(n) | Entry::BackendParams(n) | Entry::BackendFile { backend: n, .. } => n == backend,
+            Entry::Relay => false,
+        };
+        if !own {
+            return Err(format!(
+                "`{}` is outside the package of {backend}: a package holds only backends\\{backend}.conf, \
+                 backends\\{backend}.json and files under backends\\{backend}\\",
+                e.relative().display()
+            ));
+        }
+    }
+    if !out.iter().any(|(_, e)| matches!(e, Entry::Backend(_))) {
+        return Err(format!("the package names no backends\\{backend}.conf"));
+    }
+    require_conf_per_params(&out)?;
+    Ok(out)
+}
+
+/// A `.json` parameter file whose backend has no `.conf` is an error.
+fn require_conf_per_params(out: &[([u8; 32], Entry)]) -> Result<(), String> {
+    for (_, e) in out {
+        if let Entry::BackendParams(name) = e {
+            if !out.iter().any(|(_, c)| matches!(c, Entry::Backend(b) if b.eq_ignore_ascii_case(name))) {
+                return Err(format!("backends\\{name}.json has no backends\\{name}.conf"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The lines of a manifest, each a known kind of path, none named twice in any letter case.
+fn parse_manifest_lines(text: &str) -> Result<Vec<([u8; 32], Entry)>, String> {
     let mut out: Vec<([u8; 32], Entry)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (n, raw) in text.lines().enumerate() {
@@ -228,19 +282,6 @@ pub fn parse_manifest(text: &str) -> Result<Vec<([u8; 32], Entry)>, String> {
             return Err(format!("line {n}: `{path}` is named twice"));
         }
         out.push((hash, entry));
-    }
-    if !out.iter().any(|(_, e)| *e == Entry::Relay) {
-        return Err(format!("the manifest does not name {RELAY}"));
-    }
-    if !out.iter().any(|(_, e)| matches!(e, Entry::Backend(_))) {
-        return Err("the manifest names no backend".into());
-    }
-    for (_, e) in &out {
-        if let Entry::BackendParams(name) = e {
-            if !out.iter().any(|(_, c)| matches!(c, Entry::Backend(b) if b.eq_ignore_ascii_case(name))) {
-                return Err(format!("backends\\{name}.json has no backends\\{name}.conf"));
-            }
-        }
     }
     Ok(out)
 }
@@ -285,9 +326,25 @@ pub fn write_manifest(dir: &Path) -> Result<String, String> {
     Ok(to_hex(&sha256(text.as_bytes())?))
 }
 
-/// Every file of the install, read once and checked: (where it lands, its bytes). Each backend's `program` must be
-/// one of the files the manifest brings.
-fn checked_source(source: &Path, manifest_sha256: &str, root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+/// The package manifest for `dir`, a folder holding only `backends\<backend>.conf`, its `.json` and `backends\<backend>\`;
+/// anything else under `dir\backends` makes it refuse, as `add --package` would.
+pub fn write_package_manifest(dir: &Path, backend: &str) -> Result<String, String> {
+    let mut files = Vec::new();
+    files_under(dir, &dir.join("backends"), &mut files)?;
+    files.sort();
+    let mut text = String::new();
+    for f in &files {
+        let bytes = fs::read(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))?;
+        text.push_str(&format!("{}  {}\n", to_hex(&sha256(&bytes)?), f.display()));
+    }
+    parse_package_manifest(&text, backend)?;
+    let path = dir.join(MANIFEST);
+    fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(to_hex(&sha256(text.as_bytes())?))
+}
+
+/// The manifest in `source`, as text, after its SHA-256 is found equal to the one given.
+fn read_pinned_manifest(source: &Path, manifest_sha256: &str) -> Result<String, String> {
     let expected = parse_sha256(manifest_sha256).ok_or("--manifest-sha256 is not 64 hexadecimal digits")?;
     let manifest_path = source.join(MANIFEST);
     let manifest = fs::read(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
@@ -298,10 +355,32 @@ fn checked_source(source: &Path, manifest_sha256: &str, root: &Path) -> Result<V
             to_hex(&sha256(&manifest)?)
         ));
     }
-    let text = std::str::from_utf8(&manifest).map_err(|_| format!("{}: not UTF-8", manifest_path.display()))?;
+    String::from_utf8(manifest).map_err(|_| format!("{}: not UTF-8", manifest_path.display()))
+}
+
+/// Every file of the install, read once and checked: (where it lands, its bytes). Each backend's `program` must be
+/// one of the files the manifest brings.
+fn checked_source(source: &Path, manifest_sha256: &str, root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let text = read_pinned_manifest(source, manifest_sha256)?;
+    let mut files = checked_files(source, parse_manifest(&text)?, root)?;
+    let own = std::env::current_exe().map_err(|e| format!("cannot locate this executable ({e})"))?;
+    let image = fs::read(&own).map_err(|e| format!("{}: {e}", own.display()))?;
+    files.push((PathBuf::from("broker.exe"), image));
+    Ok(files)
+}
+
+/// The files of one package, read once and checked like a source's: (where it lands under `backends\`, its bytes).
+fn checked_package(source: &Path, manifest_sha256: &str, backend: &str, root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let text = read_pinned_manifest(source, manifest_sha256)?;
+    checked_files(source, parse_package_manifest(&text, backend)?, root)
+}
+
+/// Reads each manifest entry from `source`, requires its SHA-256, and judges each conf: an MCP backend's program must
+/// be among the files brought, inside the isolated-Python shape; an ssh-agent conf is parsed whole.
+fn checked_files(source: &Path, entries: Vec<([u8; 32], Entry)>, root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut files = Vec::new();
     let mut programs = Vec::new();
-    for (hash, entry) in parse_manifest(text)? {
+    for (hash, entry) in entries {
         let rel = entry.relative();
         let path = source.join(&rel);
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -353,9 +432,6 @@ fn checked_source(source: &Path, manifest_sha256: &str, root: &Path) -> Result<V
         )
         .map_err(|e| format!("{}: {e}", conf.display()))?;
     }
-    let own = std::env::current_exe().map_err(|e| format!("cannot locate this executable ({e})"))?;
-    let image = fs::read(&own).map_err(|e| format!("{}: {e}", own.display()))?;
-    files.push((PathBuf::from("broker.exe"), image));
     Ok(files)
 }
 
@@ -1010,6 +1086,109 @@ pub fn add_mode(backends: &Path, backend: &str, replace: bool) -> Result<(), Str
 /// `broker backend add`: one backend of a checked source into `<install>\pending\`, and its data folder. The service
 /// is not touched.
 pub fn backend_add(source: &Path, manifest_sha256: &str, backend: &str, replace: bool) -> Result<(), String> {
+    let (root, state, pending) = add_preamble(backend, replace)?;
+    let files = checked_source(source, manifest_sha256, &root)?;
+    let (mine, others) = split_backend(&files, backend)?;
+    others_match_installed(&root, &others, replace.then_some(backend))?;
+    add_to_pending(&root, &state, &pending, backend, replace, mine)
+}
+
+/// `broker backend add --package`: one optional backend of a release, shipped as its own package (`parse_package_manifest`),
+/// into `<install>\pending\`. It never replaces: a serving backend changes through a full source with `--replace`. It
+/// refuses a package whose conf names a stored name already taken (`taken_stores`), so one backend can never be handed
+/// another one's secret. The release checks its own packages together; this covers a package added after the install
+/// moved.
+pub fn backend_add_package(source: &Path, manifest_sha256: &str, backend: &str) -> Result<(), String> {
+    let (root, state, pending) = add_preamble(backend, false)?;
+    let files = checked_package(source, manifest_sha256, backend, &root)?;
+    let mine: Vec<(PathBuf, Vec<u8>)> = files
+        .into_iter()
+        .map(|(rel, bytes)| {
+            let under = rel.strip_prefix("backends").map_err(|_| format!("{}: not under backends", rel.display()))?;
+            Ok((Path::new(PENDING).join(under), bytes))
+        })
+        .collect::<Result<_, String>>()?;
+    let conf = Path::new(PENDING).join(format!("{backend}.conf"));
+    let text = mine
+        .iter()
+        .find(|(p, _)| p.as_path() == conf.as_path())
+        .and_then(|(_, b)| std::str::from_utf8(b).ok())
+        .ok_or(format!("the package's backends\\{backend}.conf is not UTF-8"))?;
+    let wanted = conf_stores(text, &root)?;
+    let taken = taken_stores(&root, &state)?;
+    shared_stores(&wanted, &taken).map_err(|e| format!("{backend}: {e}"))?;
+    add_to_pending(&root, &state, &pending, backend, false, mine)
+}
+
+/// Who holds a stored name that no serving conf declares: a backend that was removed or discarded leaves its secret in
+/// the store on purpose (`backend remove`, `backend discard`), and only the census retires it.
+const ORPHAN_HOLDER: &str = "no serving backend; it stays in the store until the census retires it, and only then can the name be used again";
+
+/// Every stored name that is taken, with who holds it: each name a serving conf in `<install>\backends\` declares, each
+/// `<NAME>.dpapi` in `secrets\` and each file waiting in `secrets\incoming\`. The store counts as well as the confs
+/// because a removed backend's secret outlives its conf, and a package naming it would start with a secret nobody
+/// handed it.
+fn taken_stores(root: &Path, state: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut out = installed_stores(root)?;
+    let secrets = state.join("secrets");
+    let names_in = |dir: &Path, suffix: &str| -> Result<Vec<String>, String> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            if let Some(stem) = if suffix.is_empty() { Some(name.as_str()) } else { name.strip_suffix(suffix) } {
+                names.push(stem.to_string());
+            }
+        }
+        Ok(names)
+    };
+    for name in names_in(&secrets, ".dpapi")?.into_iter().chain(names_in(&secrets.join("incoming"), "")?) {
+        if !out.iter().any(|(t, _)| t.eq_ignore_ascii_case(&name)) {
+            out.push((name, ORPHAN_HOLDER.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// The stored secret names every serving conf in `<install>\backends\` declares, with the conf that declares each.
+fn installed_stores(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let backends = root.join("backends");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&backends).map_err(|e| format!("{}: {e}", backends.display()))? {
+        let path = entry.map_err(|e| format!("{}: {e}", backends.display()))?.path();
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let Some(b) = name.strip_suffix(".conf") else { continue };
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for s in conf_stores(&text, root).map_err(|e| format!("{}: {e}", path.display()))? {
+            out.push((s, b.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// `Ok` when none of `wanted` is a stored name in `taken`, compared without letter case because the store is a folder
+/// of `<NAME>.dpapi` files on a case-insensitive file system.
+pub fn shared_stores(wanted: &[String], taken: &[(String, String)]) -> Result<(), String> {
+    let clash: Vec<String> = wanted
+        .iter()
+        .filter_map(|w| taken.iter().find(|(t, _)| t.eq_ignore_ascii_case(w)).map(|(t, b)| format!("{t} (held by {b})")))
+        .collect();
+    if clash.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("its conf names stored secrets another backend already holds: {}", clash.join(", ")))
+    }
+}
+
+/// What every add checks before reading a source: elevated from a trusted copy, a valid name, an existing install
+/// whose tree is sound, the add or replace mode right for that name, and an empty `pending\`.
+fn add_preamble(backend: &str, replace: bool) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     require_elevated_trusted_copy()?;
     if !is_valid_backend(backend) {
         return Err(format!("`{backend}` is not a valid backend name"));
@@ -1024,10 +1203,19 @@ pub fn backend_add(source: &Path, manifest_sha256: &str, backend: &str, replace:
     if exists(&pending) && fs::read_dir(&pending).map_err(|e| format!("{}: {e}", pending.display()))?.next().is_some() {
         return Err(format!("{} is not empty: one backend waits at a time; enable or discard it first", pending.display()));
     }
-    let files = checked_source(source, manifest_sha256, &root)?;
-    let (mine, others) = split_backend(&files, backend)?;
-    others_match_installed(&root, &others, replace.then_some(backend))?;
+    Ok((root, state, pending))
+}
 
+/// Writes one backend's checked files into `pending\` and makes its data folder; on any failure, undoes both.
+fn add_to_pending(
+    root: &Path,
+    state: &Path,
+    pending: &Path,
+    backend: &str,
+    replace: bool,
+    mine: Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), String> {
+    let (root, state, pending) = (root.to_path_buf(), state.to_path_buf(), pending.to_path_buf());
     let data = data_dir(&state, backend);
     // An ssh-agent backend keeps no state of its own, so it gets no data folder, as in a full install.
     let conf = Path::new(PENDING).join(format!("{backend}.conf"));
@@ -1368,6 +1556,46 @@ pub fn missing_secrets(stores: &[String], secrets: &Path) -> Vec<String> {
         .filter(|s| !exists(&secrets.join(format!("{s}.dpapi"))) && !exists(&secrets.join("incoming").join(s)))
         .cloned()
         .collect()
+}
+
+/// A stored secret's name as the store spells it: `A`-`Z`, `0`-`9` and `_`, up to 64, starting with a letter.
+pub fn is_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_uppercase()
+        && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Hands one secret value to the service: a new file `secrets\incoming\<name>` holding `value`, which the service
+/// protects at its next start and removes from `incoming\`. The folder is judged first exactly as the service judges it
+/// at start (`tree::verify_dir` against the service's SID), and the file is created new, so it inherits that folder's
+/// descriptor and no existing file is ever written through. The whole state tree is admin-only, so no unelevated
+/// process can swap the folder between the judgement and the create. A name already stored or waiting is refused.
+pub fn write_incoming_secret(name: &str, value: &[u8]) -> Result<(), String> {
+    if !is_secret_name(name) {
+        return Err(format!("`{name}` is not a stored secret's name"));
+    }
+    let (_, state) = roots()?;
+    let secrets = state.join("secrets");
+    let incoming = secrets.join("incoming");
+    tree::verify_dir(&secrets, &crate::service_sid(NAME)?)?;
+    tree::verify_dir(&incoming, &crate::service_sid(NAME)?)?;
+    if exists(&secrets.join(format!("{name}.dpapi"))) {
+        return Err(format!("{name} is already stored; a stored secret is changed by retiring it, never overwritten"));
+    }
+    let path = incoming.join(name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let written = file.write_all(value).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let removed = fs::remove_file(&path).map_err(|r| format!("; it could not be removed ({r})")).err().unwrap_or_default();
+        return Err(format!("{}: {e}{removed}", path.display()));
+    }
+    Ok(())
 }
 
 fn stop_and_wait(service: &Sc) -> Result<(), String> {
@@ -2330,6 +2558,81 @@ mod tests {
         let entries: Vec<_> = m.into_iter().map(|(_, e)| e).collect();
         assert_eq!(entries, [Entry::Relay, Entry::Backend("google".into()), Entry::Backend("files".into())]);
         assert_eq!(Entry::Backend("google".into()).relative(), Path::new(r"backends\google.conf"));
+    }
+
+    #[test]
+    fn a_package_holds_its_own_trio_and_nothing_else() {
+        let ok = parse_package_manifest(
+            &format!("{H}  backends/vt.conf\n{H}  backends/vt.json\n{H}  backends/vt/node.exe\n{H}  backends/vt/lib/a.js\n"),
+            "vt",
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 4);
+        // Each path outside the trio is refused, the ones that belong to no backend included.
+        for bad in [
+            format!("{H}  backends/vt.conf\n{H}  relay.exe\n"),
+            format!("{H}  backends/vt.conf\n{H}  backends/other.conf\n"),
+            format!("{H}  backends/vt.conf\n{H}  backends/other/x.dll\n"),
+            format!("{H}  backends/vt.conf\n{H}  backends/other.json\n"),
+            format!("{H}  backends/vt.conf\n{H}  broker.exe\n"),
+            format!("{H}  backends/vt.conf\n{H}  x.txt\n"),
+            format!("{H}  backends/vt/node.exe\n"),
+            format!("{H}  backends/vt.json\n"),
+            format!("{H}  backends/vt.conf\n{H}  backends/VT/node.exe\n"),
+            format!("{H}  backends/vt.conf\n{H}  backends/vt.conf\n"),
+        ] {
+            assert!(parse_package_manifest(&bad, "vt").is_err(), "{bad}");
+        }
+        assert!(parse_package_manifest(&format!("{H}  backends/vt.conf\n"), "../vt").is_err());
+        // A source manifest is no package: it names the relay.
+        assert!(parse_package_manifest(&format!("{H}  relay.exe\n{H}  backends/vt.conf\n"), "vt").is_err());
+    }
+
+    #[test]
+    fn a_package_naming_a_held_secret_is_refused() {
+        let taken = vec![("GW_A_CLIENT_SECRET".to_string(), "gw-a".to_string()), ("VT_KEY".to_string(), "vt".to_string())];
+        assert!(shared_stores(&["NEXUS_KEY".to_string()], &taken).is_ok());
+        assert!(shared_stores(&[], &taken).is_ok());
+        let e = shared_stores(&["NEXUS_KEY".to_string(), "vt_key".to_string()], &taken).unwrap_err();
+        assert!(e.contains("VT_KEY (held by vt)"), "{e}");
+        assert!(!e.contains("NEXUS_KEY"), "{e}");
+    }
+
+    #[test]
+    fn a_stored_secret_no_conf_names_is_still_taken() {
+        let dir = std::env::temp_dir().join(format!("ibb-taken-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, state) = (dir.join("install"), dir.join("state"));
+        fs::create_dir_all(root.join("backends")).unwrap();
+        fs::create_dir_all(state.join("secrets").join("incoming")).unwrap();
+        fs::write(state.join("secrets").join("OLD_KEY.dpapi"), b"x").unwrap();
+        fs::write(state.join("secrets").join("incoming").join("WAIT_KEY"), b"x").unwrap();
+        fs::create_dir(state.join("secrets").join("NOT_A_FILE.dpapi")).unwrap();
+        let taken = taken_stores(&root, &state).unwrap();
+        let names: Vec<&str> = taken.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"OLD_KEY") && names.contains(&"WAIT_KEY"), "{names:?}");
+        assert!(!names.contains(&"NOT_A_FILE"), "{names:?}");
+        // A removed backend's secret refuses a package that names it, in any letter case.
+        let e = shared_stores(&["old_key".to_string()], &taken).unwrap_err();
+        assert!(e.contains("OLD_KEY (held by no serving backend"), "{e}");
+        assert!(shared_stores(&["NEW_KEY".to_string()], &taken).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_written_package_manifest_is_one_add_accepts() {
+        let dir = std::env::temp_dir().join(format!("ibb-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("backends").join("vt")).unwrap();
+        fs::write(dir.join("backends").join("vt.conf"), b"c").unwrap();
+        fs::write(dir.join("backends").join("vt").join("node.exe"), b"n").unwrap();
+        let hash = write_package_manifest(&dir, "vt").unwrap();
+        let text = read_pinned_manifest(&dir, &hash).unwrap();
+        assert_eq!(parse_package_manifest(&text, "vt").unwrap().len(), 2);
+        // A stray file of another backend makes the writer refuse, as add would.
+        fs::write(dir.join("backends").join("other.conf"), b"o").unwrap();
+        assert!(write_package_manifest(&dir, "vt").is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

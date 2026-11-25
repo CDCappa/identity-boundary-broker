@@ -272,6 +272,163 @@ pub fn next_steps(root: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     Ok((lines, keys))
 }
 
+/// Where a release keeps its optional backends: `packages\<backend>\`, each with its own manifest and its trio under
+/// `backends\`, exactly what `broker backend add --package` reads.
+pub const PACKAGES: &str = "packages";
+
+/// An optional backend a release carries, anchored by its package manifest's SHA-256, which the setup image embeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Package {
+    pub backend: String,
+    pub manifest_sha256: [u8; 32],
+}
+
+/// The package list a setup image carries: `<package manifest SHA-256>  <backend>` per line. Empty text is a release
+/// with no optional backend.
+pub fn parse_packages(text: &str) -> Result<Vec<Package>, String> {
+    let mut out: Vec<Package> = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (hash, backend) = line.split_once("  ").ok_or(format!("package line {}: expected `<sha256>  <backend>`", n + 1))?;
+        let manifest_sha256 = parse_sha256(hash).ok_or(format!("package line {}: not a SHA-256 digest", n + 1))?;
+        if !crate::is_valid_backend(backend) {
+            return Err(format!("package line {}: `{backend}` is not a valid backend name", n + 1));
+        }
+        if out.iter().any(|p| p.backend == backend) {
+            return Err(format!("package line {}: {backend} is named twice", n + 1));
+        }
+        out.push(Package { backend: backend.to_string(), manifest_sha256 });
+    }
+    Ok(out)
+}
+
+/// What staging one package needs, read from the extracted release: the package manifest (its SHA-256 must equal the
+/// embedded one, so the text is anchored by the image) and, from it, every file with its digest, `broker.exe` first.
+/// The paths are relative to the release folder and the stage alike.
+pub fn package_release(source: &Path, package: &Package, broker_sha256: &str) -> Result<(String, Vec<([u8; 32], PathBuf)>), String> {
+    let dir = Path::new(PACKAGES).join(&package.backend);
+    let path = source.join(&dir).join(MANIFEST);
+    let manifest = fs::read(&path).map_err(|e| format!("{}: {e} (is the whole release extracted here?)", path.display()))?;
+    let digest = sha256(&manifest)?;
+    if digest != package.manifest_sha256 {
+        return Err(format!("{}: does not match the package this setup carries", path.display()));
+    }
+    let text = String::from_utf8(manifest).map_err(|_| format!("{}: not UTF-8", path.display()))?;
+    let broker = parse_sha256(broker_sha256.trim()).ok_or("the release's broker.exe digest is not 64 hexadecimal digits")?;
+    let mut files = vec![(broker, PathBuf::from(BROKER)), (digest, dir.join(MANIFEST))];
+    for (hash, entry) in install::parse_package_manifest(&text, &package.backend)? {
+        files.push((hash, dir.join(entry.relative())));
+    }
+    Ok((text, files))
+}
+
+/// Refuses unless standard input is a console. The key prompt reads the console itself, and a key that arrives
+/// through a pipe, a script or a redirected file has already passed through something that may keep it.
+pub fn require_console_input() -> Result<(), String> {
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+    let mut mode = 0u32;
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if input.is_null() || unsafe { GetConsoleMode(input, &mut mode) } == 0 {
+        return Err("standard input is not a console; a key is typed or pasted into this console, never piped or \
+                    redirected, so nothing was done"
+            .into());
+    }
+    Ok(())
+}
+
+/// Overwrites `bytes` with zeros through volatile writes, so the compiler cannot drop the clearing of a buffer nobody
+/// reads again.
+pub fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
+fn wipe_wide(units: &mut [u16]) {
+    for u in units.iter_mut() {
+        unsafe { std::ptr::write_volatile(u, 0) };
+    }
+}
+
+/// Prints `prompt` and reads one line from the console (`CONIN$`) with echo off, as UTF-8 bytes without the line
+/// break or surrounding blanks. Every buffer the line passed through is cleared before this returns. An empty line, or
+/// one that fills the buffer, is refused.
+pub fn read_console_secret(prompt: &str) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, ReadConsoleW, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+    };
+    require_console_input()?;
+    let name = crate::wide("CONIN$");
+    let console = unsafe {
+        CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null_mut(), OPEN_EXISTING, 0, null_mut())
+    };
+    if console == INVALID_HANDLE_VALUE {
+        return Err(format!("cannot open the console (error {})", unsafe { windows_sys::Win32::Foundation::GetLastError() }));
+    }
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(console, &mut mode) } == 0 {
+        unsafe { CloseHandle(console) };
+        return Err("cannot read the console's mode".into());
+    }
+    let quiet = (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & !ENABLE_ECHO_INPUT;
+    if unsafe { SetConsoleMode(console, quiet) } == 0 {
+        unsafe { CloseHandle(console) };
+        return Err("cannot turn the console's echo off, so the key was not asked".into());
+    }
+    print!("{prompt} ");
+    let _ = std::io::stdout().flush();
+    let mut buf = vec![0u16; 4096];
+    let mut read = 0u32;
+    let ok = unsafe { ReadConsoleW(console, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len() as u32, &mut read, null_mut()) };
+    let restored = unsafe { SetConsoleMode(console, mode) };
+    unsafe { CloseHandle(console) };
+    println!();
+    let n = (read as usize).min(buf.len());
+    let outcome = if ok == 0 {
+        Err("cannot read the console".to_string())
+    } else if n == buf.len() {
+        Err("the line is longer than any key this setup takes".to_string())
+    } else {
+        let line = &buf[..n];
+        let start = line.iter().position(|&c| !matches!(c, 0x20 | 0x09 | 0x0d | 0x0a)).unwrap_or(n);
+        let end = line.iter().rposition(|&c| !matches!(c, 0x20 | 0x09 | 0x0d | 0x0a)).map_or(start, |e| e + 1);
+        if start >= end {
+            Err("nothing was typed".to_string())
+        } else {
+            String::from_utf16(&line[start..end]).map(String::into_bytes).map_err(|_| "the line is not valid text".to_string())
+        }
+    };
+    wipe_wide(&mut buf);
+    if restored == 0 {
+        eprintln!("note: the console's echo could not be turned back on; close this console when done");
+    }
+    outcome
+}
+
+/// The staged `broker.exe backend add --package` for one package.
+pub fn run_staged_add_package(stage: &Path, package: &Package) -> Result<(), String> {
+    let dir = stage.join(PACKAGES).join(&package.backend);
+    let dir = dir.to_string_lossy();
+    let hash = to_hex(&package.manifest_sha256);
+    run_staged(stage, &["backend", "add", "--package", &dir, "--manifest-sha256", &hash, "--backend", &package.backend], "add")
+}
+
+/// The staged `broker.exe backend enable`, which refuses before it stops the service when a secret is missing.
+pub fn run_staged_enable(stage: &Path, backend: &str) -> Result<(), String> {
+    run_staged(stage, &["backend", "enable", "--backend", backend], "enable")
+}
+
+/// The staged `broker.exe backend discard`, which empties `pending\` of a backend whose add was not completed.
+pub fn run_staged_discard(stage: &Path, backend: &str) -> Result<(), String> {
+    run_staged(stage, &["backend", "discard", "--backend", backend], "discard")
+}
+
 /// The installed `broker.exe ssh-key show` for one backend, with the same confined environment as the install.
 pub fn show_generated_key(root: &Path, backend: &str) -> Result<(), String> {
     let windows = system_path(GetSystemWindowsDirectoryW)?;
@@ -327,6 +484,47 @@ mod tests {
         fs::write(src.join("relay.exe"), relay).unwrap();
         fs::write(src.join("backends").join("g.conf"), conf).unwrap();
         src
+    }
+
+    #[test]
+    fn a_package_list_names_each_backend_once() {
+        assert!(parse_packages("").unwrap().is_empty());
+        let p = parse_packages(&format!("{H}  virustotal\n{H}  nexus-mods\n")).unwrap();
+        assert_eq!(p.iter().map(|p| p.backend.as_str()).collect::<Vec<_>>(), ["virustotal", "nexus-mods"]);
+        for bad in [format!("{H}  vt\n{H}  vt\n"), format!("{H} vt\n"), format!("xyz  vt\n"), format!("{H}  ../vt\n")] {
+            assert!(parse_packages(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_package_is_anchored_by_the_digest_the_image_carries() {
+        let src = scratch("pkg");
+        let dir = src.join(PACKAGES).join("vt");
+        fs::create_dir_all(dir.join("backends").join("vt")).unwrap();
+        fs::write(dir.join("backends").join("vt.conf"), b"c").unwrap();
+        fs::write(dir.join("backends").join("vt").join("node.exe"), b"n").unwrap();
+        let digest = install::write_package_manifest(&dir, "vt").unwrap();
+        let package = Package { backend: "vt".into(), manifest_sha256: parse_sha256(&digest).unwrap() };
+        let broker = to_hex(&sha256(b"b").unwrap());
+        let (_, files) = package_release(&src, &package, &broker).unwrap();
+        let paths: Vec<String> = files.iter().map(|(_, p)| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(paths[0], BROKER);
+        assert!(paths.contains(&r"packages\vt\SHA256SUMS".to_string()));
+        assert!(paths.contains(&r"packages\vt\backends\vt\node.exe".to_string()));
+        // A package manifest changed after the image was built is refused before any file is read.
+        let other = Package { backend: "vt".into(), manifest_sha256: [7u8; 32] };
+        assert!(package_release(&src, &other, &broker).unwrap_err().contains("does not match the package"));
+        fs::remove_dir_all(&src).unwrap();
+    }
+
+    #[test]
+    fn a_secret_name_is_the_stores_spelling() {
+        for ok in ["VIRUSTOTAL_API_KEY", "A", "X1_2"] {
+            assert!(install::is_secret_name(ok), "{ok}");
+        }
+        for bad in ["", "lower", "1ABC", "A-B", "A.B", r"..\X", &"A".repeat(65)] {
+            assert!(!install::is_secret_name(bad), "{bad}");
+        }
     }
 
     #[test]

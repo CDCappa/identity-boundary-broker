@@ -167,9 +167,9 @@ function New-Source([string]$Name, [scriptblock]$Mutate, [scriptblock]$AfterMani
   $d
 }
 
-function Assert-Arm([string]$Name, [scriptblock]$Mutate, [string]$Expect, [scriptblock]$AfterManifest, [switch]$WithProbe, [switch]$WithSshAgent, [switch]$WithPythonProgram, [switch]$WithNodeProgram) {
+function Assert-Arm([string]$Name, [scriptblock]$Mutate, [string]$Expect, [scriptblock]$AfterManifest, [switch]$WithProbe, [switch]$WithSshAgent, [switch]$WithPythonProgram, [switch]$WithNodeProgram, [string[]]$Packaged = @()) {
   $script:n++
-  $r = Test-BrokerInstallSource (New-Source $Name $Mutate $AfterManifest -WithProbe:$WithProbe -WithSshAgent:$WithSshAgent -WithPythonProgram:$WithPythonProgram -WithNodeProgram:$WithNodeProgram) $roots
+  $r = Test-BrokerInstallSource (New-Source $Name $Mutate $AfterManifest -WithProbe:$WithProbe -WithSshAgent:$WithSshAgent -WithPythonProgram:$WithPythonProgram -WithNodeProgram:$WithNodeProgram) $roots -Packaged $Packaged
   $joined = $r.Refusals -join ' | '
   $ok = if ($Expect -eq '') { $r.Refusals.Count -eq 0 } else { $r.Refusals.Count -gt 0 -and $joined -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
@@ -180,6 +180,10 @@ $gwB = 'backends\example-gw-b.conf'; $gwA = 'backends\example-gw-a.conf'
 $json = "backends\$BrokerParamsBackend.json"
 
 Assert-Arm 'limpia'                       $null ''
+# A backend of the table may be missing from the core only when it ships as a package, and only that one.
+Assert-Arm 'paquete-ausente-sin-declarar'  { param($f) $f[$gwB] = $null } 'example-gw-b.conf: falta en la fuente'
+Assert-Arm 'paquete-ausente-declarado'     { param($f) $f[$gwB] = $null } '' -Packaged 'example-gw-b'
+Assert-Arm 'paquete-no-exime-a-otro'       { param($f) $f[$gwB] = $null; $f[$gwA] = $null } 'example-gw-a.conf: falta en la fuente' -Packaged 'example-gw-b'
 Assert-Arm 'b-lee-secretos-de-a'          { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_', 'EX_A_' } 'no lleva el prefijo EX_B_'
 Assert-Arm 'prefijo-ajeno-en-minusculas'  { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_CLIENT_ID', 'ex_a_client_id' } 'no lleva el prefijo EX_B_'
 Assert-Arm 'prefijo-propio-en-minusculas' { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_CLIENT_ID', 'ex_b_client_id' } ''

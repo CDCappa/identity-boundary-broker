@@ -13,6 +13,8 @@ use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_L
 /// The release this image carries (`build.rs`): empty in a build made without one.
 const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/release-manifest.txt"));
 const BROKER_SHA256: &str = include_str!(concat!(env!("OUT_DIR"), "/release-broker-sha256.txt"));
+/// The release's optional backends, `<package manifest SHA-256>  <backend>` per line (`build.rs`); empty when it has none.
+const PACKAGES: &str = include_str!(concat!(env!("OUT_DIR"), "/release-packages.txt"));
 
 fn main() -> ExitCode {
     // From here on, a DLL loads from System32 only. An installer run from `Downloads` is the
@@ -25,8 +27,10 @@ fn main() -> ExitCode {
     let outcome = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => run(),
         ["--uninstall"] => uninstall(),
+        ["--add"] => list_packages(),
+        ["--add", backend] => add(backend),
         _ => {
-            eprintln!("usage: ibb-setup [--uninstall]   (in an administrator's console, from the extracted release)");
+            eprintln!("usage: ibb-setup [--uninstall | --add [<backend>]]   (in an administrator's console, from the extracted release)");
             return ExitCode::from(2);
         }
     };
@@ -136,5 +140,102 @@ fn run() -> Result<(), String> {
             println!("  {line}");
         }
     }
+    let packages = setup::parse_packages(PACKAGES)?;
+    if !packages.is_empty() {
+        println!();
+        println!("This release also carries MCP servers that take an API key. Each is added on its own, now or later.");
+        for package in &packages {
+            if ask_yes(&format!("Add {} now? Type yes to add it:", package.backend))? {
+                add_package(package)?;
+            }
+        }
+        println!("To add one later: ibb-setup --add <name>, in an administrator's console.");
+    }
+    Ok(())
+}
+
+/// `ibb-setup --add`: the optional backends this release carries.
+fn list_packages() -> Result<(), String> {
+    let packages = setup::parse_packages(PACKAGES)?;
+    if packages.is_empty() {
+        println!("This release carries no optional backend.");
+    }
+    for p in &packages {
+        println!("{}", p.backend);
+    }
+    Ok(())
+}
+
+/// `ibb-setup --add <backend>`: one optional backend into an installed broker.
+fn add(backend: &str) -> Result<(), String> {
+    // Before anything is read: a key is never taken from a pipe or a redirected file, which may keep a copy.
+    setup::require_console_input()?;
+    // A build made without a release carries no package either; this refuses it with the install's own words.
+    setup::parse_release(MANIFEST, BROKER_SHA256)?;
+    require_elevated()?;
+    let packages = setup::parse_packages(PACKAGES)?;
+    let package = packages.iter().find(|p| p.backend == backend).ok_or(format!(
+        "this release carries no package named {backend} (run ibb-setup --add to list them)"
+    ))?;
+    add_package(package)
+}
+
+/// Stages the package and `broker.exe`, verifies both against this image, asks for each secret its conf names that
+/// the broker does not hold yet, then adds and enables it. A key lives only in this process's memory until it is written
+/// into `secrets\incoming\`, and is cleared right after.
+fn add_package(package: &setup::Package) -> Result<(), String> {
+    setup::require_console_input()?;
+    let (root, state) = install::roots()?;
+    if std::fs::symlink_metadata(&root).is_err() {
+        return Err("the broker is not installed; run ibb-setup first".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this executable ({e})"))?;
+    let source = exe.parent().ok_or("this executable has no parent folder")?;
+    let (text, files) = setup::package_release(source, package, BROKER_SHA256)?;
+    let staged = setup::Release { manifest: &text, manifest_sha256: package.manifest_sha256, files };
+    let stage = setup::stage_dir()?;
+    setup::clear_stale_stage(&stage)?;
+    let outcome = setup::stage_release(source, &stage, setup::STAGE_SDDL, &staged).and_then(|()| {
+        let conf = stage.join(setup::PACKAGES).join(&package.backend).join("backends").join(format!("{}.conf", package.backend));
+        let conf_text = std::fs::read_to_string(&conf).map_err(|e| format!("{}: {e}", conf.display()))?;
+        let stores = install::conf_stores(&conf_text, &root)?;
+        let missing = install::missing_secrets(&stores, &state.join("secrets"));
+        let mut keys: Vec<(String, Vec<u8>)> = Vec::new();
+        // The add runs first, so a package the broker refuses is refused before anything is typed; a prompt that fails
+        // after it discards the pending add.
+        let asked = (|| {
+            setup::run_staged_add_package(&stage, package)?;
+            for name in &missing {
+                match setup::read_console_secret(&format!("Paste the {} value {name}, then press Enter (it is not shown):", package.backend)) {
+                    Ok(value) => keys.push((name.clone(), value)),
+                    Err(e) => {
+                        let _ = setup::run_staged_discard(&stage, &package.backend);
+                        return Err(format!("{e}; the add was discarded"));
+                    }
+                }
+            }
+            for (name, value) in &keys {
+                if let Err(e) = install::write_incoming_secret(name, value) {
+                    let _ = setup::run_staged_discard(&stage, &package.backend);
+                    return Err(format!("{e}; the add was discarded"));
+                }
+                println!("stored for the service: {name}");
+            }
+            setup::run_staged_enable(&stage, &package.backend)
+        })();
+        for (_, value) in keys.iter_mut() {
+            setup::wipe(value);
+        }
+        asked
+    });
+    let cleared = std::fs::remove_dir_all(&stage);
+    outcome?;
+    if let Err(e) = cleared {
+        eprintln!("note: {} could not be removed ({e}); it holds only verified copies", stage.display());
+    }
+    println!();
+    println!("Added {}. Clear the clipboard if you pasted the key (Windows key + V lists what it keeps).", package.backend);
+    println!("Connect Claude Code: in an ordinary terminal (NOT as administrator), run:");
+    println!("  {}", setup::claude_add_line(&root.join(install::RELAY), &package.backend));
     Ok(())
 }

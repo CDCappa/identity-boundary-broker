@@ -81,6 +81,10 @@ param(
   # never re-staged, because a re-stage is not byte-identical (the interpreter's .pyc, pip's launchers and RECORD files
   # differ per run, measured 2026-11-10: 527 of 9181 files) and add refuses any difference in a serving backend.
   [Parameter(ParameterSetName = 'Build')][switch]$FromInstalled,
+  # Backends of this source that ship as OPTIONAL packages (`packages\<b>\`, added later by `ibb-setup --add`), never
+  # installed with the core. The whole source is judged first, so the account check covers the core and every package
+  # together; then each named backend's trio moves out, gets its own manifest, and the core is judged again alone.
+  [Parameter(ParameterSetName = 'Build')][string[]]$Packages,
   # The machine's profile (JSON, data only), which the library loads; see `BrokerInstallSource.ps1`.
   [Parameter(Mandatory)][string]$ProfilePath,
   [Parameter(ParameterSetName = 'Check', Mandatory)][string]$CheckOnly
@@ -108,7 +112,12 @@ function Show-Result($r, [string]$Source) {
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Check') {
-  $r = Test-BrokerInstallSource $CheckOnly
+  # A source with packages lists them in packages\PACKAGES.txt; those backends may be absent from the core.
+  $listPath = Join-Path $CheckOnly 'packages\PACKAGES.txt'
+  $packaged = if (Test-Path -LiteralPath $listPath) {
+    @([IO.File]::ReadAllLines($listPath) | Where-Object { $_.Trim() } | ForEach-Object { $_.Substring(66).Trim() })
+  } else { @() }
+  $r = Test-BrokerInstallSource $CheckOnly -Packaged $packaged
   Show-Result $r $CheckOnly
   $load = Test-BrokerSourceLoad $CheckOnly (Get-PinnedBrokerBinary 'broker.exe' $ToolSha256)
   $load.Lines
@@ -273,6 +282,43 @@ if (-not $load.Ok) {
   $load.Lines
   throw 'la carga del broker sobre esta fuente no es la esperada; SHA256SUMS borrado'
 }
+$packageLines = @()
+if ($Packages) {
+  # The union was judged above. Each package now leaves the core with exactly its trio, which `broker manifest
+  # --package` refuses to write over anything else; the core's own manifest, account check and load run again alone.
+  $listLines = @()
+  foreach ($b in $Packages) {
+    $conf = Join-Path $Out "backends\$b.conf"
+    if (-not (Test-Path -LiteralPath $conf -PathType Leaf)) { throw "paquete ${b}: la fuente no tiene backends\$b.conf" }
+    $pkgBackends = Join-Path $Out "packages\$b\backends"
+    [void][IO.Directory]::CreateDirectory($pkgBackends)
+    foreach ($rel in "$b.conf", "$b.json", $b) {
+      $from = Join-Path $Out "backends\$rel"
+      if (Test-Path -LiteralPath $from) { Move-Item -LiteralPath $from -Destination (Join-Path $pkgBackends $rel) }
+    }
+    $printedPkg = & $broker manifest (Join-Path $Out "packages\$b") --package $b 2>&1
+    if ($LASTEXITCODE -ne 0) { $printedPkg; throw "broker manifest --package $b salio con $LASTEXITCODE" }
+    $pkgSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $Out "packages\$b\SHA256SUMS")))).ToLowerInvariant()
+    $listLines += "$pkgSha  $b"
+  }
+  # The list ibb-setup embeds (IBB_RELEASE_PACKAGES); outside backends\, so install never reads it.
+  [IO.File]::WriteAllText((Join-Path $Out 'packages\PACKAGES.txt'), (($listLines + '') -join "`n"), $utf8)
+  $printed = & $broker manifest $Out 2>&1
+  if ($LASTEXITCODE -ne 0) { $printed; throw "broker manifest (nucleo) salio con $LASTEXITCODE" }
+  $r = Test-BrokerInstallSource $Out $roots -Copied $copied -Packaged $Packages
+  if ($r.Refusals.Count) {
+    Remove-Item -LiteralPath (Join-Path $Out 'SHA256SUMS') -Force
+    Show-Result $r $Out
+    throw 'el nucleo sin sus paquetes cruza ambitos; SHA256SUMS borrado'
+  }
+  $load = Test-BrokerSourceLoad $Out $broker $roots
+  if (-not $load.Ok) {
+    Remove-Item -LiteralPath (Join-Path $Out 'SHA256SUMS') -Force
+    $load.Lines
+    throw 'la carga del broker sobre el nucleo sin sus paquetes no es la esperada; SHA256SUMS borrado'
+  }
+  $packageLines = @('', 'PAQUETES OPCIONALES (ibb-setup --add; la cuenta se juzgo sobre el nucleo y todos juntos):') + ($listLines | ForEach-Object { "  $_" })
+}
 $hash = { param($p) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($p))) }
 $report = @(
   if ($replacing) {
@@ -297,6 +343,7 @@ $report = @(
     'chequeos necesita una falla nueva para la sonda.'
   }
   if ($replacing) { ''; $replaceLines }
+  $packageLines
   if ($PythonProgram) {
     ''
     "PROGRAMA PYTHON $($pyPins.Backend): python -I -m $($pyPins.Module), lock $($pyPins.Lock.Sha256)$(if ($null -ne $pyPins.Clone) { ", clone en $($pyPins.Clone.Commit), rutas $($pyPins.Clone.Paths -join ', ')" })"

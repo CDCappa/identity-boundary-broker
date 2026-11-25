@@ -2,6 +2,7 @@
 //! manifest the file `IBB_RELEASE_MANIFEST` names, byte for byte, and the SHA-256 of the release's `broker.exe` in
 //! `IBB_RELEASE_BROKER_SHA256`. With neither, the image carries empty text and refuses to install. With only one, the
 //! build stops, because a setup that carries half a release would be refused only at the developer's machine.
+//! `IBB_RELEASE_PACKAGES`, optional, names the list of the release's optional backends and their package digests.
 
 use std::env;
 use std::fs;
@@ -22,6 +23,19 @@ fn main() {
         (None, None) => (Vec::new(), Vec::new()),
         _ => panic!("IBB_RELEASE_MANIFEST and IBB_RELEASE_BROKER_SHA256 are set together or not at all"),
     };
+    // The release's optional backends: `IBB_RELEASE_PACKAGES` names a file of `<package manifest SHA-256>  <backend>`
+    // lines, embedded byte for byte. It belongs to a release, so it is refused without one.
+    println!("cargo:rerun-if-env-changed=IBB_RELEASE_PACKAGES");
+    let packages = match env::var_os("IBB_RELEASE_PACKAGES") {
+        Some(_) if text.is_empty() => panic!("IBB_RELEASE_PACKAGES is set without a release (IBB_RELEASE_MANIFEST)"),
+        Some(path) => {
+            let path = PathBuf::from(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::read(&path).unwrap_or_else(|e| panic!("IBB_RELEASE_PACKAGES {}: {e}", path.display()))
+        }
+        None => Vec::new(),
+    };
     fs::write(out.join("release-manifest.txt"), text).expect("write the embedded manifest");
     fs::write(out.join("release-broker-sha256.txt"), hash).expect("write the embedded broker digest");
+    fs::write(out.join("release-packages.txt"), packages).expect("write the embedded package list");
 }
