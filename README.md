@@ -114,4 +114,5 @@ folder is still in use. After a restart, run the same command again to delete th
 - The broker serves Google Workspace, but a release does not yet carry the OAuth client that lets you sign in with your
   own account.
 - You cannot yet add an MCP server that is not on the reviewed list. Such a server will run only inside an enclosure, so
-  it will not be able to read your files or write outside its own folder. The enclosure is not built yet.
+  it will not be able to read your files or write outside its own folder. The enclosure is built, but no release
+  offers it yet.
