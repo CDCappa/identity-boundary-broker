@@ -11,6 +11,8 @@
 //! The environment block is exactly the one the caller gives. `CreateProcessW` refuses an AppContainer child whose
 //! block lacks `LOCALAPPDATA` (error 203), and Windows then adds `TEMP` and `TMP` inside the container's own folder.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io;
@@ -147,22 +149,25 @@ pub fn judge_package_aces(aces: Option<&[Ace]>, own: Option<(&str, bool)>) -> Re
     Ok(())
 }
 
+/// The folders of the program tree that hold a backend's own folder: `backends\` serves it, `backend add` fills
+/// `pending\` before `enable`, and a replace moves the old program into `previous\`. The grant moves with the folder.
+const OWN_FOLDER_PARENTS: [&str; 3] = ["backends", crate::install::PENDING, crate::install::PREVIOUS];
+
 /// The program tree's rule for application packages, checked every time the service starts, because an ACE added after
 /// the install is the case it exists for.
 pub struct TreeRule {
     root: PathBuf,
-    /// Each contained backend's name and its package SID, derived from the name at the check.
-    contained: Vec<(String, String)>,
+    /// Each own folder's name met by the walk, lowercased, and the package SID derived from it.
+    derived: RefCell<HashMap<String, String>>,
 }
 
 impl TreeRule {
-    /// The rule for the program tree `root` and the contained backends `names`.
-    pub fn new(root: &Path, names: &[&str]) -> Result<TreeRule, String> {
-        let mut contained = Vec::new();
-        for name in names {
-            contained.push((name.to_string(), derive_sid(&profile_name(name)?)?.to_string_form()?));
-        }
-        Ok(TreeRule { root: root.to_path_buf(), contained })
+    /// The rule for the program tree `root`. The package SID that a backend's own folder may grant is derived from the
+    /// folder's own name, never from the loaded configuration, because a backend in `pending\` or `previous\` is not
+    /// loaded. A grant to `ibb.<name>` on a folder called `<name>` reaches nothing unless a contained backend of that
+    /// name runs.
+    pub fn new(root: &Path) -> TreeRule {
+        TreeRule { root: root.to_path_buf(), derived: RefCell::new(HashMap::new()) }
     }
 
     /// Judges every folder and file of the tree, the root included, through handles that do not follow a reparse
@@ -188,21 +193,40 @@ impl TreeRule {
 
     fn judge(&self, path: &Path, directory: bool) -> Result<(), String> {
         let security = read_security(path, directory)?;
-        judge_package_aces(security.aces.as_deref(), self.own(path)).map_err(|e| format!("{}: {e}", path.display()))
+        let aces = security.aces.as_deref();
+        // The SID is derived only for an object that names a package at all, so a derivation that fails can stop the
+        // service only where the exception is needed.
+        let names_a_package = aces.is_some_and(|a| a.iter().any(|ace| ace.sid.starts_with(PACKAGE_AUTHORITY)));
+        let own = match self.own_folder(path, directory) {
+            Some((name, is_folder)) if names_a_package => Some((self.derive(&name)?, is_folder)),
+            _ => None,
+        };
+        judge_package_aces(aces, own.as_ref().map(|(sid, f)| (sid.as_str(), *f))).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// The package SID of the contained backend whose own folder `backends\<backend>\` holds `path`, and whether `path`
-    /// is that folder itself.
-    fn own(&self, path: &Path) -> Option<(&str, bool)> {
+    /// The name of the backend whose own folder `backends\<name>\`, `pending\<name>\` or `previous\<name>\` holds
+    /// `path`, lowercased, and whether `path` is that folder itself. A name no backend can carry has no own folder.
+    fn own_folder(&self, path: &Path, directory: bool) -> Option<(String, bool)> {
         let parts: Vec<_> = path.strip_prefix(&self.root).ok()?.components().collect();
-        if parts.len() < 2 || !parts[0].as_os_str().eq_ignore_ascii_case("backends") {
+        if parts.len() < 2 || !OWN_FOLDER_PARENTS.iter().any(|p| parts[0].as_os_str().eq_ignore_ascii_case(p)) {
             return None;
         }
-        let folder = parts[1].as_os_str();
-        self.contained
-            .iter()
-            .find(|(name, _)| folder.eq_ignore_ascii_case(name.as_str()))
-            .map(|(_, sid)| (sid.as_str(), parts.len() == 2))
+        // A file beside the folders, such as `<name>.conf`, is not an own folder even when its name could be one.
+        if parts.len() == 2 && !directory {
+            return None;
+        }
+        let name = parts[1].as_os_str().to_str()?.to_ascii_lowercase();
+        (crate::is_valid_backend(&name) && profile_name(&name).is_ok()).then_some((name, parts.len() == 2))
+    }
+
+    /// The package SID of the backend `name`, derived once per walk.
+    fn derive(&self, name: &str) -> Result<String, String> {
+        if let Some(sid) = self.derived.borrow().get(name) {
+            return Ok(sid.clone());
+        }
+        let sid = derive_sid(&profile_name(name)?)?.to_string_form()?;
+        self.derived.borrow_mut().insert(name.to_string(), sid.clone());
+        Ok(sid)
     }
 }
 
@@ -539,37 +563,61 @@ mod tests {
     #[test]
     fn the_rule_places_each_object() {
         let root = Path::new(r"C:\x");
-        let rule = TreeRule { root: root.into(), contained: vec![("tool".into(), OWN.into())] };
-        assert_eq!(rule.own(&root.join(r"backends\tool")), Some((OWN, true)));
-        assert_eq!(rule.own(&root.join(r"backends\Tool\lib\a.js")), Some((OWN, false)));
-        assert_eq!(rule.own(&root.join(r"backends\tool.conf")), None);
-        assert_eq!(rule.own(&root.join(r"backends\tool.json")), None);
-        assert_eq!(rule.own(&root.join(r"backends\other\x")), None);
-        assert_eq!(rule.own(&root.join("backends")), None);
-        assert_eq!(rule.own(&root.join("relay.exe")), None);
-        assert_eq!(rule.own(root), None);
+        let rule = TreeRule::new(root);
+        let own = |rel: &str, directory: bool| rule.own_folder(&root.join(rel), directory);
+        for top in ["backends", "pending", "Previous"] {
+            assert_eq!(own(&format!(r"{top}\tool"), true), Some(("tool".into(), true)));
+            assert_eq!(own(&format!(r"{top}\Tool\lib\a.js"), false), Some(("tool".into(), false)));
+            assert_eq!(own(&format!(r"{top}\tool.conf"), false), None);
+            assert_eq!(own(&format!(r"{top}\tool.json"), false), None);
+            // A file that carries a backend's name beside the folders is not its folder.
+            assert_eq!(own(&format!(r"{top}\tool"), false), None);
+            assert_eq!(own(top, true), None);
+        }
+        // A name no backend can carry: too long for a profile, or with a character the names exclude.
+        assert_eq!(own(&format!(r"backends\{}", "a".repeat(61)), true), None);
+        assert_eq!(own(r"pending\tool.bak", true), None);
+        assert_eq!(own(r"secrets\tool", true), None);
+        assert_eq!(own("relay.exe", false), None);
+        assert_eq!(own("", true), None);
     }
 
-    /// A scratch program tree as the install makes it, with the unelevated user as owner: a protected root, `backends\`
-    /// inheriting, and `backends\tool\` born with its own package's read and execute, as `install::program_dir_sddl`
-    /// writes it, holding a file and a folder.
+    /// The SDDL of the scratch tree's root, owned by the unelevated user `user`.
+    fn root_sddl(user: &str) -> String {
+        format!("O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})")
+    }
+
+    /// The package SID of the backend `name`.
+    fn package(name: &str) -> String {
+        derive_sid(&profile_name(name).unwrap()).unwrap().to_string_form().unwrap()
+    }
+
+    /// `rel` born as `install::program_dir_sddl` writes an own folder, granting `sid` the rights `mask`, and holding a
+    /// file and a folder that inherit the grant.
+    fn own_dir(root: &Path, rel: &str, user: &str, sid: &str, mask: u32) {
+        let dir = root.join(rel);
+        let dacl = crate::install::granting_dacl(&root_sddl(user), sid).replace(&format!("0x{READ_EXECUTE:x}"), &format!("0x{mask:x}"));
+        crate::tree::create_dir_with(&dir, &format!("O:{user}{dacl}")).unwrap();
+        // The folder keeps what its parent passes down: the user still writes inside it.
+        fs::write(dir.join("a.js"), "a").unwrap();
+        fs::create_dir(dir.join("lib")).unwrap();
+        fs::write(dir.join(r"lib\b.js"), "b").unwrap();
+    }
+
+    /// A scratch program tree as the install makes it, with the unelevated user as owner: a protected root, `backends\`,
+    /// `pending\` and `previous\` inheriting, and `backends\tool\` born with its own package's read and execute.
     fn scratch_tree(tag: &str, mask: u32) -> (PathBuf, String, String) {
         let root = std::env::temp_dir().join(format!("ibb-tree-rule-{tag}-{}", std::process::id()));
         let probe = std::env::temp_dir().join(format!("ibb-tree-owner-{tag}-{}", std::process::id()));
         fs::create_dir(&probe).unwrap();
         let user = read_security(&probe, true).unwrap().owner;
         fs::remove_dir(&probe).unwrap();
-        let root_sddl = format!("O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})");
-        crate::tree::create_dir_with(&root, &root_sddl).unwrap();
-        crate::tree::create_dir_with(&root.join("backends"), &format!("O:{user}")).unwrap();
-        let own = derive_sid(&profile_name("tool").unwrap()).unwrap().to_string_form().unwrap();
-        let tool = root.join(r"backends\tool");
-        let dacl = crate::install::granting_dacl(&root_sddl, &own).replace(&format!("0x{READ_EXECUTE:x}"), &format!("0x{mask:x}"));
-        crate::tree::create_dir_with(&tool, &format!("O:{user}{dacl}")).unwrap();
-        // The folder keeps what its parent passes down: the user still writes inside it.
-        fs::write(tool.join("a.js"), "a").unwrap();
-        fs::create_dir(tool.join("lib")).unwrap();
-        fs::write(tool.join(r"lib\b.js"), "b").unwrap();
+        crate::tree::create_dir_with(&root, &root_sddl(&user)).unwrap();
+        for top in OWN_FOLDER_PARENTS {
+            crate::tree::create_dir_with(&root.join(top), &format!("O:{user}")).unwrap();
+        }
+        let own = package("tool");
+        own_dir(&root, r"backends\tool", &user, &own, mask);
         fs::write(root.join(r"backends\tool.conf"), "c").unwrap();
         (root, user, own)
     }
@@ -578,7 +626,7 @@ mod tests {
     fn the_rule_judges_a_real_tree() {
         // Control (arm 5): the own package reads its own folder, inherited by everything inside.
         let (root, user, own) = scratch_tree("control", READ_EXECUTE);
-        let rule = TreeRule::new(&root, &["tool"]).unwrap();
+        let rule = TreeRule::new(&root);
         assert_eq!(rule.verify(), Ok(()));
         let inside = read_security(&root.join(r"backends\tool\lib\b.js"), false).unwrap().aces.unwrap();
         assert!(inside.iter().any(|a| a.sid == own && a.inherited), "{inside:?}");
@@ -593,19 +641,51 @@ mod tests {
         let e = rule.verify().unwrap_err();
         assert!(e.contains("tool.json") && e.contains(&own), "{e}");
         fs::remove_file(&json).unwrap();
-        // Arm 3: another contained backend's package on this backend's folder.
-        let two = TreeRule::new(&root, &["tool", "other"]).unwrap();
-        let other = two.contained[1].1.clone();
+        // Arm 3: another backend's package on this backend's folder.
+        let other = package("other");
         crate::tree::create_dir_with(&root.join(r"backends\tool\x"), &format!("O:{user}D:(A;OICI;0x1200a9;;;{other})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;{user})")).unwrap();
-        assert!(two.verify().unwrap_err().contains(&other));
+        assert!(rule.verify().unwrap_err().contains(&other));
         fs::remove_dir(root.join(r"backends\tool\x")).unwrap();
         assert_eq!(rule.verify(), Ok(()));
         fs::remove_dir_all(&root).unwrap();
         // Arm 4: the own package on its own folder with a write bit.
         let (root, _, _) = scratch_tree("write", 0x1201bf);
-        let e = TreeRule::new(&root, &["tool"]).unwrap().verify().unwrap_err();
+        let e = TreeRule::new(&root).verify().unwrap_err();
         assert!(e.contains("0x001201bf"), "{e}");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_rule_takes_the_own_folder_in_pending_and_previous() {
+        // A contained backend added before its `enable`, and the old program a replace moved aside: both carry the
+        // grant `install::program_dir_sddl` gave them, and the service still starts.
+        let (root, user, own) = scratch_tree("moved", READ_EXECUTE);
+        own_dir(&root, r"pending\tool", &user, &own, READ_EXECUTE);
+        own_dir(&root, r"previous\tool", &user, &own, READ_EXECUTE);
+        // A second contained backend that exists only in `pending\`, which no loaded configuration names.
+        own_dir(&root, r"pending\fresh", &user, &package("fresh"), READ_EXECUTE);
+        assert_eq!(TreeRule::new(&root).verify(), Ok(()));
+        fs::remove_dir_all(&root).unwrap();
+
+        // Controls: another backend's package in `pending\<b>\`, a write bit in `previous\<b>\`, the own package on a
+        // folder whose name is no backend's, and the own package on `pending\` itself.
+        // Each case names the object its refusal must name.
+        let cases: [(&str, &str, &dyn Fn(&Path, &str, &str)); 4] = [
+            ("c1", r"\pending\tool: ", &|root, user, _| own_dir(root, r"pending\tool", user, &package("other"), READ_EXECUTE)),
+            ("c2", r"\previous\tool: ", &|root, user, own| own_dir(root, r"previous\tool", user, own, 0x1201bf)),
+            ("c3", r"\pending\tool.old: ", &|root, user, own| own_dir(root, r"pending\tool.old", user, own, READ_EXECUTE)),
+            ("c4", r"\pending: ", &|root, user, own| {
+                fs::remove_dir(root.join("pending")).unwrap();
+                own_dir(root, "pending", user, own, READ_EXECUTE);
+            }),
+        ];
+        for (tag, object, plant) in cases {
+            let (root, user, own) = scratch_tree(tag, READ_EXECUTE);
+            plant(&root, &user, &own);
+            let e = TreeRule::new(&root).verify().expect_err(tag);
+            assert!(e.contains(object), "{tag}: {e}");
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]

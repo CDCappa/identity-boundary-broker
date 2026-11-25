@@ -456,13 +456,12 @@ fn start(stop: HANDLE) -> Result<Running, String> {
     std::mem::forget(job);
 
     let (base_env, home) = built_environment()?;
-    // With a contained backend, no ACE of the program tree may name an application package beyond each contained
-    // backend's own read of its own folder. Checked once, before any pipe exists, so a bad tree stops the service
-    // before it serves anyone. Only an elevated token can change the tree, and every change the package makes
-    // restarts the service, so a check per session would buy nothing.
-    let contained: Vec<&str> = configs.iter().filter(|(_, c)| c.contained).map(|(n, _)| n.as_str()).collect();
-    if !contained.is_empty() {
-        contain::TreeRule::new(&root, &contained)?
+    // With a contained backend, no ACE of the program tree may name an application package beyond each backend's own
+    // read of its own folder. Checked once, before any pipe exists, so a bad tree stops the service before it serves
+    // anyone. Only an elevated token can change the tree, and every change the package makes restarts the service, so
+    // a check per session would buy nothing.
+    if configs.iter().any(|(_, c)| c.contained) {
+        contain::TreeRule::new(&root)
             .verify()
             .map_err(|e| format!("the program tree refuses a contained backend: {e}"))?;
     }
