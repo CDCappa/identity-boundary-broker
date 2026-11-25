@@ -147,8 +147,8 @@ pub fn judge_package_aces(aces: Option<&[Ace]>, own: Option<(&str, bool)>) -> Re
     Ok(())
 }
 
-/// The program tree's rule for application packages, checked when the service starts and again before every start of
-/// a contained backend, because an ACE added after the install is the case it exists for.
+/// The program tree's rule for application packages, checked every time the service starts, because an ACE added after
+/// the install is the case it exists for.
 pub struct TreeRule {
     root: PathBuf,
     /// Each contained backend's name and its package SID, derived from the name at the check.

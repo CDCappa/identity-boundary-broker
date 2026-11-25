@@ -457,16 +457,15 @@ fn start(stop: HANDLE) -> Result<Running, String> {
 
     let (base_env, home) = built_environment()?;
     // With a contained backend, no ACE of the program tree may name an application package beyond each contained
-    // backend's own read of its own folder. Checked here, so a bad tree stops the service, and again before every
-    // contained start.
+    // backend's own read of its own folder. Checked once, before any pipe exists, so a bad tree stops the service
+    // before it serves anyone. Only an elevated token can change the tree, and every change the package makes
+    // restarts the service, so a check per session would buy nothing.
     let contained: Vec<&str> = configs.iter().filter(|(_, c)| c.contained).map(|(n, _)| n.as_str()).collect();
-    let tree_rule = if contained.is_empty() {
-        None
-    } else {
-        let rule = contain::TreeRule::new(&root, &contained)?;
-        rule.verify().map_err(|e| format!("the program tree refuses a contained backend: {e}"))?;
-        Some(Arc::new(rule))
-    };
+    if !contained.is_empty() {
+        contain::TreeRule::new(&root, &contained)?
+            .verify()
+            .map_err(|e| format!("the program tree refuses a contained backend: {e}"))?;
+    }
     let mut backends = Vec::new();
     for (name, cfg) in configs {
         let mut loaded = Vec::new();
@@ -506,7 +505,6 @@ fn start(stop: HANDLE) -> Result<Running, String> {
             gate: Mutex::new(Gate::default()),
             secret_values: values,
             cwd,
-            tree_rule: container.as_ref().and(tree_rule.clone()),
             container,
         }));
     }
@@ -878,8 +876,6 @@ struct Backend {
     cwd: PathBuf,
     /// The AppContainer a backend marked `isolation = lpac` starts in; `None` for every other backend.
     container: Option<contain::ContainerSid>,
-    /// The program tree's rule, judged again before every start of a contained backend; `None` for every other.
-    tree_rule: Option<Arc<contain::TreeRule>>,
 }
 
 /// The mode new sessions take, and the live sessions' end events. One lock covers both, so a session either chose its
@@ -987,8 +983,6 @@ fn contained_environment(base: &[(String, String)]) -> Result<Vec<(String, Strin
 
 fn spawn(b: &Backend, env: &[(String, String)]) -> io::Result<BackendProcess> {
     if let Some(container) = &b.container {
-        let rule = b.tree_rule.as_ref().ok_or_else(|| io::Error::other("a contained backend without its tree rule"))?;
-        rule.verify().map_err(|e| io::Error::other(format!("the program tree refuses a contained backend: {e}")))?;
         let c = contain::spawn(container, &b.cfg.program, &b.cfg.args, env, &b.cwd)?;
         return Ok(BackendProcess { process: c.process, pid: c.pid, stdin: Some(c.stdin), stdout: Some(c.stdout), stderr: Some(c.stderr) });
     }
@@ -1814,7 +1808,6 @@ mod arming_tests {
             secret_values: Vec::new(),
             cwd: dir.clone(),
             container: None,
-            tree_rule: None,
         });
         let mut arming = Arming {
             arm_dir: dir.join("arm"),
