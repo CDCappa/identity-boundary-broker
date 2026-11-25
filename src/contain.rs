@@ -16,7 +16,8 @@
 //! names no package in its DACL, so on it such a program ends at once with `0xC0000142` (STATUS_DLL_INIT_FAILED): node
 //! and CPython's extension modules do, a static program importing no `user32.dll` does not. The new desktop's DACL
 //! names the one package SID of the session with `DESKTOP_PACKAGE_RIGHTS`, and it closes when the session's
-//! `Contained` drops.
+//! `Contained` drops. The window station stays the service's, and while a session of a package lives its DACL grants
+//! that package SID `WINSTA_PACKAGE_RIGHTS`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,6 +28,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, SetHandleInformation, SetLastError, ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT,
@@ -299,6 +301,13 @@ pub const DESKTOP_RIGHT_NAMES: [(u32, &str); 9] = [
     (DESKTOP_SWITCHDESKTOP, "DESKTOP_SWITCHDESKTOP"),
 ];
 
+/// The rights a session's package may never hold on the window station: reading the screen, changing the station's
+/// attributes and reaching the clipboard.
+pub const WINSTA_NEVER: u32 = WINSTA_READSCREEN | WINSTA_WRITEATTRIBUTES | WINSTA_ACCESSCLIPBOARD;
+/// The rights a live session's package holds on the service's window station: the least with which `user32.dll`
+/// initializes there. Measured on a window station of its own by `measure_the_station_rights`, with node 24 and with
+/// `where.exe`: without either right the program ends with `0xC0000142`, and every other right changes nothing.
+pub const WINSTA_PACKAGE_RIGHTS: u32 = WINSTA_ACCESSGLOBALATOMS | READ_CONTROL;
 /// The rights a session's package may never hold on its desktop: hooking other threads, recording or playing back
 /// input, and switching the visible desktop.
 pub const DESKTOP_NEVER: u32 = DESKTOP_HOOKCONTROL | DESKTOP_JOURNALRECORD | DESKTOP_JOURNALPLAYBACK | DESKTOP_SWITCHDESKTOP;
@@ -332,11 +341,15 @@ const DESKTOP_HEAP_KB: u32 = 512;
 ///
 /// The window station is the process's own and not one per session, because Windows lets only a member of
 /// Administrators name a window station, and an unnamed one is the logon session's, which every session of the
-/// service shares (`CreateWindowStationW`, parameter `lpwinsta`).
+/// service shares (`CreateWindowStationW`, parameter `lpwinsta`). `user32.dll` does not initialize without
+/// `WINSTA_PACKAGE_RIGHTS` on the station, so while any session of a package lives, the station's DACL holds one ACE
+/// granting that package SID those rights (`StationGrant`); the last session of the package to end removes it.
 pub struct SessionDesktop {
     desktop: HDESK,
     /// `<station>\<desktop>`, the form `STARTUPINFOW.lpDesktop` takes.
     name: String,
+    /// Dropped after the desktop is closed, since fields drop after `drop` runs.
+    _station: Option<StationGrant>,
 }
 
 // The handle is only closed, once, in `drop`; a desktop handle is not bound to a thread.
@@ -344,14 +357,22 @@ unsafe impl Send for SessionDesktop {}
 
 impl SessionDesktop {
     /// Makes a desktop for the package `container` on the calling process's window station, granting the package
-    /// `desktop_rights`. Refuses any right in `DESKTOP_NEVER`, and a name that already exists.
+    /// `desktop_rights` on the desktop and `WINSTA_PACKAGE_RIGHTS` on the station while the desktop lives. Refuses any
+    /// right in `DESKTOP_NEVER`, and a name that already exists.
     pub fn new(container: &ContainerSid, desktop_rights: u32) -> Result<SessionDesktop, String> {
+        Self::make(container, desktop_rights, true)
+    }
+
+    /// `new`, with the station's ACE only when `grant_station`: a measurement that sets the station's DACL itself
+    /// passes `false`.
+    fn make(container: &ContainerSid, desktop_rights: u32, grant_station: bool) -> Result<SessionDesktop, String> {
         if desktop_rights & DESKTOP_NEVER != 0 {
             return Err(format!(
                 "a session's package may not hold {}",
                 right_names(desktop_rights & DESKTOP_NEVER, &DESKTOP_RIGHT_NAMES)
             ));
         }
+        let station_grant = if grant_station { Some(StationGrant::take(container)?) } else { None };
         let package = container.to_string_form()?;
         let creator = crate::sid_to_string(&crate::token_user_sid()?);
         let mut random = [0u8; 16];
@@ -375,7 +396,7 @@ impl SessionDesktop {
         if desktop.is_null() {
             return Err(format!("CreateDesktopExW {station}\\{desktop_name}: {error}"));
         }
-        let made = SessionDesktop { desktop, name: format!("{station}\\{desktop_name}") };
+        let made = SessionDesktop { desktop, name: format!("{station}\\{desktop_name}"), _station: station_grant };
         // CreateDesktopExW opens a desktop that already has the name, with that desktop's DACL, and says so only here.
         if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
             return Err(format!("CreateDesktopExW {}: the desktop already existed", made.name));
@@ -399,6 +420,135 @@ impl Drop for SessionDesktop {
     fn drop(&mut self) {
         unsafe { CloseDesktop(self.desktop) };
     }
+}
+
+/// One live session's share of its package's ACE on the process's window station. The first share of a package adds
+/// the ACE, the last one to drop removes it. `STATION_GRANTS` counts the shares per package SID and is held across each
+/// read and rewrite of the station's DACL, so two sessions starting or ending at once never lose each other's ACE.
+struct StationGrant {
+    package: String,
+    sid: Vec<u8>,
+}
+
+/// The live shares per package SID, as (SID string, count).
+static STATION_GRANTS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+impl StationGrant {
+    fn take(container: &ContainerSid) -> Result<StationGrant, String> {
+        let package = container.to_string_form()?;
+        let sid = unsafe { crate::copy_sid(container.0) }?;
+        let mut grants = STATION_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+        match grants.iter_mut().find(|(p, _)| *p == package) {
+            Some((_, count)) => *count += 1,
+            None => {
+                set_station_ace(&sid, &package, true)?;
+                grants.push((package.clone(), 1));
+            }
+        }
+        Ok(StationGrant { package, sid })
+    }
+}
+
+impl Drop for StationGrant {
+    fn drop(&mut self) {
+        let mut grants = STATION_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = grants.iter().position(|(p, _)| *p == self.package) else { return };
+        grants[i].1 -= 1;
+        if grants[i].1 == 0 {
+            grants.remove(i);
+            // A removal that fails leaves the ACE until the service's logon session, and its station, end; the next
+            // session of the package finds it and keeps it, since it carries exactly these rights.
+            let _ = set_station_ace(&self.sid, &self.package, false);
+        }
+    }
+}
+
+/// Rewrites the DACL of the process's window station with `package`'s ACE granting `WINSTA_PACKAGE_RIGHTS` (`grant`),
+/// or with no ACE for it. Every other ACE is copied as it is, inheritance flags included, because the station's
+/// inheritable ACEs are what its desktops are born with. Any ACE naming the package other than an allow ACE of exactly
+/// those rights with no flags is refused rather than rewritten.
+fn set_station_ace(sid: &[u8], package: &str, grant: bool) -> Result<(), String> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo, SE_WINDOW_OBJECT};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, AddAce, EqualSid, GetAce, GetLengthSid, InitializeAcl, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseWindowStation, OpenWindowStationW};
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    const WRITE_DAC: u32 = 0x0004_0000;
+
+    let name = wide(&process_station_name()?);
+    let station = unsafe { OpenWindowStationW(name.as_ptr(), 0, READ_CONTROL | WRITE_DAC) };
+    if station.is_null() {
+        return Err(format!("OpenWindowStationW (read and write its DACL): {}", io::Error::last_os_error()));
+    }
+    struct Station(windows_sys::Win32::System::StationsAndDesktops::HWINSTA);
+    impl Drop for Station {
+        fn drop(&mut self) {
+            unsafe { CloseWindowStation(self.0) };
+        }
+    }
+    let station = Station(station);
+    let psid = sid.as_ptr() as PSID;
+    unsafe {
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        let rc = GetSecurityInfo(station.0 as HANDLE, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl, null_mut(), &mut sd);
+        if rc != 0 {
+            return Err(format!("the window station's DACL: GetSecurityInfo error {rc}"));
+        }
+        let _sd = crate::tree::Descriptor(sd);
+        if dacl.is_null() {
+            return Err("the window station has a null DACL".into());
+        }
+        let revision = (*dacl).AclRevision;
+        let mut kept: Vec<(*mut c_void, u16)> = Vec::new();
+        let mut found = false;
+        for i in 0..u32::from((*dacl).AceCount) {
+            let mut ace: *mut c_void = null_mut();
+            if GetAce(dacl, i, &mut ace) == 0 {
+                return Err(format!("the window station's ACE {i}: {}", io::Error::last_os_error()));
+            }
+            let header = &*(ace as *const ACE_HEADER);
+            let allowed = u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE;
+            let names_package = (allowed || u32::from(header.AceType) == windows_sys::Win32::System::SystemServices::ACCESS_DENIED_ACE_TYPE)
+                && EqualSid(&(*(ace as *const ACCESS_ALLOWED_ACE)).SidStart as *const u32 as PSID, psid) != 0;
+            if names_package {
+                let mask = (*(ace as *const ACCESS_ALLOWED_ACE)).Mask;
+                if !allowed || header.AceFlags != 0 || mask != WINSTA_PACKAGE_RIGHTS {
+                    return Err(format!("the window station already names {package} with an ACE this service did not write"));
+                }
+                found = true;
+                continue;
+            }
+            kept.push((ace, header.AceSize));
+        }
+        if grant == found {
+            return Ok(());
+        }
+        let ace_size = |extra: u32| size_of::<ACCESS_ALLOWED_ACE>() as u32 - size_of::<u32>() as u32 + extra;
+        let size = size_of::<ACL>() as u32
+            + kept.iter().map(|(_, s)| u32::from(*s)).sum::<u32>()
+            + if grant { ace_size(GetLengthSid(psid)) } else { 0 };
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let new = buffer.as_mut_ptr() as *mut ACL;
+        if InitializeAcl(new, size, u32::from(revision)) == 0 {
+            return Err(format!("InitializeAcl: {}", io::Error::last_os_error()));
+        }
+        for (ace, s) in &kept {
+            if AddAce(new, u32::from(revision), u32::MAX, *ace, u32::from(*s)) == 0 {
+                return Err(format!("AddAce: {}", io::Error::last_os_error()));
+            }
+        }
+        if grant && AddAccessAllowedAce(new, u32::from(revision), WINSTA_PACKAGE_RIGHTS, psid) == 0 {
+            return Err(format!("AddAccessAllowedAce: {}", io::Error::last_os_error()));
+        }
+        let rc = SetSecurityInfo(station.0 as HANDLE, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), new, null());
+        if rc != 0 {
+            return Err(format!("the window station's DACL: SetSecurityInfo error {rc}"));
+        }
+    }
+    Ok(())
 }
 
 /// The name of the calling process's window station.
@@ -1010,8 +1160,47 @@ mod tests {
         delete_profile("ibb-contain-test-dacl").unwrap();
     }
 
+    /// The ACEs of the process's window station that name `package`.
+    fn station_aces_of(package: &str) -> Vec<Ace> {
+        window_aces(unsafe { GetProcessWindowStation() } as HANDLE).into_iter().filter(|a| a.sid == package).collect()
+    }
+
+    #[test]
+    fn the_station_names_a_package_exactly_while_a_session_of_it_lives() {
+        let sid = derive_sid("ibb.contain-test-station").unwrap();
+        let package = sid.to_string_form().unwrap();
+        assert!(station_aces_of(&package).is_empty());
+        let a = SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS).unwrap();
+        let b = SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS).unwrap();
+        let aces = station_aces_of(&package);
+        assert_eq!(aces.len(), 1, "{aces:?}");
+        assert!(aces[0].allows && !aces[0].inherited && !aces[0].inherit_only);
+        assert_eq!(aces[0].mask, WINSTA_PACKAGE_RIGHTS);
+        drop(a);
+        assert_eq!(station_aces_of(&package).len(), 1, "the other session still lives");
+        drop(b);
+        assert!(station_aces_of(&package).is_empty());
+    }
+
+    #[test]
+    fn the_station_keeps_every_other_ace_as_it_was() {
+        let before = window_aces(unsafe { GetProcessWindowStation() } as HANDLE);
+        let sid = derive_sid("ibb.contain-test-keep").unwrap();
+        let package = sid.to_string_form().unwrap();
+        let d = SessionDesktop::new(&sid, DESKTOP_PACKAGE_RIGHTS).unwrap();
+        // Other tests running at once add and remove their own packages' ACEs, so only the rest is compared.
+        let is_one_package = |sid: &str| sid.starts_with("S-1-15-2-") && sid != "S-1-15-2-1" && sid != "S-1-15-2-2";
+        let others = |aces: Vec<Ace>| -> Vec<Ace> { aces.into_iter().filter(|a| !is_one_package(&a.sid)).collect() };
+        let during = window_aces(unsafe { GetProcessWindowStation() } as HANDLE);
+        assert_eq!(others(during), others(before.clone()));
+        assert_eq!(station_aces_of(&package).len(), 1);
+        drop(d);
+        assert_eq!(others(window_aces(unsafe { GetProcessWindowStation() } as HANDLE)), others(before));
+    }
+
     #[test]
     fn the_forbidden_rights_are_refused_and_never_granted() {
+        assert_eq!(WINSTA_PACKAGE_RIGHTS & WINSTA_NEVER, 0);
         assert_eq!(DESKTOP_PACKAGE_RIGHTS & DESKTOP_NEVER, 0);
         let sid = derive_sid("ibb.contain-test-never").unwrap();
         for d in [DESKTOP_HOOKCONTROL, DESKTOP_JOURNALRECORD, DESKTOP_JOURNALPLAYBACK, DESKTOP_SWITCHDESKTOP] {
@@ -1099,6 +1288,72 @@ mod tests {
         }
         println!("minimum: desktop {}", right_names(d, &DESKTOP_RIGHT_NAMES));
         println!("minimum re-run: {:#x}", run(Some(d)));
+    }
+
+    /// The window station rights a contained `user32.dll` program needs, run by hand as an administrator (only one may
+    /// name a window station): `<test exe> --ignored --nocapture measure_the_station_rights`. It makes a named station
+    /// whose DACL grants the package the rights under test and a desktop in it with `DESKTOP_PACKAGE_RIGHTS`, starts
+    /// the program there (`IBB_MEASURE_PROGRAM` and `IBB_MEASURE_ARGS` as in `measure_the_package_rights`), and removes
+    /// each station right the program does not need, one at a time.
+    #[test]
+    #[ignore]
+    fn measure_the_station_rights() {
+        use windows_sys::Win32::System::StationsAndDesktops::{CloseWindowStation, CreateWindowStationW, SetProcessWindowStation};
+        let program = std::env::var("IBB_MEASURE_PROGRAM").map(PathBuf::from).unwrap_or_else(|_| user32_program());
+        let args_text = std::env::var("IBB_MEASURE_ARGS").unwrap_or_else(|_| "/?".to_string());
+        let args: Vec<String> = args_text.split('|').filter(|a| !a.is_empty()).map(String::from).collect();
+        let profile = "ibb-contain-measure-station";
+        let sid = ensure_profile(profile).unwrap();
+        let package = sid.to_string_form().unwrap();
+        let creator = crate::sid_to_string(&crate::token_user_sid().unwrap());
+        let mut serial = 0u32;
+        let mut run_with = |station_rights: u32, desktop_rights: u32| -> u32 {
+            serial += 1;
+            let station = format!("ibb-measure-{}-{serial}", std::process::id());
+            let sd = crate::tree::descriptor_from_sddl(&session_sddl(&creator, &package, station_rights)).unwrap();
+            let sa = attributes(&sd);
+            let w = wide(&station);
+            // `SessionDesktop::new` reads the station's name, which takes `WINSTA_READATTRIBUTES` on this handle.
+            let access = WINSTA_CREATEDESKTOP | WINSTA_READATTRIBUTES | READ_CONTROL;
+            let winsta = unsafe { CreateWindowStationW(w.as_ptr(), 0, access, &sa) };
+            assert!(!winsta.is_null(), "CreateWindowStationW {station}: {}", io::Error::last_os_error());
+            let previous = unsafe { GetProcessWindowStation() };
+            assert_ne!(unsafe { SetProcessWindowStation(winsta) }, 0);
+            let desktop = SessionDesktop::make(&sid, desktop_rights, false);
+            assert_ne!(unsafe { SetProcessWindowStation(previous) }, 0);
+            let desktop = desktop.unwrap();
+            assert!(desktop.name().starts_with(&format!("{station}\\")), "{}", desktop.name());
+            let c = spawn_on(&sid, Some(desktop), &program, &args, &base_env(), &std::env::temp_dir()).unwrap();
+            drop(c.stdin);
+            let code = wait_exit_code(&c.process).unwrap();
+            drop(c.desktop);
+            unsafe { CloseWindowStation(winsta) };
+            code
+        };
+        // The standard rights too: an interactive WinSta0 grants ALL RESTRICTED APPLICATION PACKAGES `READ_CONTROL`.
+        let standard: [(u32, &str); 4] =
+            [(0x0001_0000, "DELETE"), (READ_CONTROL, "READ_CONTROL"), (0x0004_0000, "WRITE_DAC"), (0x0008_0000, "WRITE_OWNER")];
+        let rights: Vec<(u32, &str)> = WINSTA_RIGHT_NAMES.iter().copied().chain(standard).collect();
+        let all = rights.iter().fold(0, |a, (b, _)| a | b);
+        let desktop_all = (DESKTOP_RIGHT_NAMES.iter().fold(0, |a, (b, _)| a | b) & !DESKTOP_NEVER) | 0x000F_0000;
+        println!("program {} {:?}", program.display(), args);
+        println!("station none, desktop measured: {:#x}", run_with(0, DESKTOP_PACKAGE_RIGHTS));
+        println!("station all, desktop measured: {:#x}", run_with(all, DESKTOP_PACKAGE_RIGHTS));
+        println!("station all, desktop all allowed and standard: {:#x}", run_with(all, desktop_all));
+        let ok = run_with(all, DESKTOP_PACKAGE_RIGHTS);
+        assert_eq!(ok, 0, "the program does not start even with every station right");
+        let mut run = |w: u32| run_with(w, DESKTOP_PACKAGE_RIGHTS);
+        let mut w = all;
+        for (bit, name) in rights.iter() {
+            let code = run(w & !bit);
+            println!("  without {name}: {code:#x}");
+            if code == 0 {
+                w &= !bit;
+            }
+        }
+        println!("minimum: station {}", right_names(w, &rights));
+        println!("minimum re-run: {:#x}", run(w));
+        delete_profile(profile).unwrap();
     }
 
     #[test]
