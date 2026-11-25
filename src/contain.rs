@@ -65,6 +65,23 @@ impl Drop for ContainerSid {
     }
 }
 
+// The SID is written once by the create or derive call and only read afterwards, until the single free in `drop`, so
+// sessions on several threads may share it.
+unsafe impl Send for ContainerSid {}
+unsafe impl Sync for ContainerSid {}
+
+/// The longest AppContainer name Windows takes.
+const MAX_PROFILE_NAME: usize = 64;
+
+/// The AppContainer profile name of a backend: a fixed prefix and the backend's name, which is lowercase ASCII.
+pub fn profile_name(backend: &str) -> Result<String, String> {
+    let name = format!("ibb.{backend}");
+    if name.len() > MAX_PROFILE_NAME {
+        return Err(format!("backend {backend}: a contained backend's name has at most {} characters", MAX_PROFILE_NAME - 4));
+    }
+    Ok(name)
+}
+
 /// Creates the AppContainer profile `name` for the calling account, or finds it if it exists, and returns its SID.
 /// The profile lives under the caller's own profile: for the broker's virtual account, under its `ServiceProfiles`
 /// folder, never inside a user's profile.
@@ -376,6 +393,13 @@ mod tests {
         assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quote(r"C:\dir with space\"), r#""C:\dir with space\\""#);
         assert_eq!(quote(r"a\\b c"), r#""a\\b c""#);
+    }
+
+    #[test]
+    fn a_profile_name_fits_the_windows_limit() {
+        assert_eq!(profile_name("tool").unwrap(), "ibb.tool");
+        assert_eq!(profile_name(&"a".repeat(60)).unwrap().len(), 64);
+        assert!(profile_name(&"a".repeat(61)).is_err());
     }
 
     #[test]

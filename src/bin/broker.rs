@@ -477,8 +477,19 @@ fn start(stop: HANDLE) -> Result<Running, String> {
             env.extend(loaded.iter().map(|(s, v)| (s.var.clone(), v.clone())));
             env
         };
-        let env = build(&cfg.env);
-        let env_write = cfg.armed_env_entries().map(|entries| build(&entries));
+        // A contained backend's environment is built from nothing: its own entries and secrets, plus the two values
+        // an AppContainer child cannot start without. Its working folder is its program's own folder, the one place
+        // its package SID is granted.
+        let (env, env_write, cwd, container) = if cfg.contained {
+            let mut env = contained_environment(&base_env)?;
+            env.extend(cfg.env.iter().cloned());
+            env.extend(loaded.iter().map(|(s, v)| (s.var.clone(), v.clone())));
+            let container = contain::ensure_profile(&contain::profile_name(&name)?)?;
+            let cwd = cfg.program.parent().ok_or(format!("backend {name}: its program has no folder"))?.to_path_buf();
+            (env, None, cwd, Some(container))
+        } else {
+            (build(&cfg.env), cfg.armed_env_entries().map(|entries| build(&entries)), home.clone(), None)
+        };
         drop(loaded);
         backends.push(Arc::new(Backend {
             path: pipe_path(&name),
@@ -488,7 +499,8 @@ fn start(stop: HANDLE) -> Result<Running, String> {
             env_write,
             gate: Mutex::new(Gate::default()),
             secret_values: values,
-            cwd: home.clone(),
+            cwd,
+            container,
         }));
     }
     let arming = Arming::start(&backends, &state_dir()?, &own, &broker, Arc::clone(&log));
@@ -857,6 +869,8 @@ struct Backend {
     gate: Mutex<Gate>,
     secret_values: Vec<String>,
     cwd: PathBuf,
+    /// The AppContainer a backend marked `isolation = lpac` starts in; `None` for every other backend.
+    container: Option<contain::ContainerSid>,
 }
 
 /// The mode new sessions take, and the live sessions' end events. One lock covers both, so a session either chose its
@@ -947,7 +961,26 @@ fn built_environment() -> Result<(Vec<(String, String)>, PathBuf), String> {
     Ok((env, profile))
 }
 
+/// The two entries of the built environment a contained backend receives: `LOCALAPPDATA`, without which
+/// `CreateProcessW` refuses an AppContainer child (error 203), and `SYSTEMROOT`, without which Node's random generator
+/// aborts. Both come from the service's own built environment, so neither names a user's folder.
+fn contained_environment(base: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+    ["LOCALAPPDATA", "SYSTEMROOT"]
+        .iter()
+        .map(|name| {
+            base.iter()
+                .find(|(k, _)| k == name)
+                .cloned()
+                .ok_or(format!("the built environment has no {name}"))
+        })
+        .collect()
+}
+
 fn spawn(b: &Backend, env: &[(String, String)]) -> io::Result<BackendProcess> {
+    if let Some(container) = &b.container {
+        let c = contain::spawn(container, &b.cfg.program, &b.cfg.args, env, &b.cwd)?;
+        return Ok(BackendProcess { process: c.process, pid: c.pid, stdin: Some(c.stdin), stdout: Some(c.stdout), stderr: Some(c.stderr) });
+    }
     Command::new(&b.cfg.program)
         .args(&b.cfg.args)
         .env_clear()
@@ -1769,6 +1802,7 @@ mod arming_tests {
             gate: Mutex::new(Gate::default()),
             secret_values: Vec::new(),
             cwd: dir.clone(),
+            container: None,
         });
         let mut arming = Arming {
             arm_dir: dir.join("arm"),
