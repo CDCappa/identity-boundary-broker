@@ -1,0 +1,5 @@
+# Static CRT: each executable's closure is itself plus system DLLs.
+# DEPENDENTLOADFLAG 0x800: static imports resolve from System32 only, so a DLL placed beside a copy of either executable
+# is never loaded. The flag is read back from each binary's load configuration by tests/load_config.rs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

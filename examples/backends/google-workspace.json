@@ -1,0 +1,10 @@
+{"schema": 1,
+ "log_dir": "C:\\ProgramData\\identity-boundary-broker\\logs",
+ "contexts": {
+   "work":     {"mode": "domain", "port": "8001",
+                "attachments": "C:\\ProgramData\\identity-boundary-broker\\data\\google-workspace",
+                "attachment_retention_s": 600, "tools": ["docs", "drive", "sheets", "forms"]},
+   "personal": {"mode": "exact", "port": "8002",
+                "attachments": "C:\\ProgramData\\identity-boundary-broker\\data\\google-workspace-personal",
+                "tools": ["docs", "drive", "sheets"]}},
+ "child": ["C:\\Program Files\\identity-boundary-broker\\backends\\google-workspace\\python.exe", "-I", "-m", "main"]}

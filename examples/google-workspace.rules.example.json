@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "contexts": {
+    "work": {"email": "someone@example.org", "domain": "example.org"},
+    "personal": {"email": "someone@example.com", "domain": null}
+  }
+}

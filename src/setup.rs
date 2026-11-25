@@ -1,0 +1,509 @@
+//! `ibb-setup`: the first install on a developer's machine, elevated.
+//!
+//! The developer checks the SHA-256 of `ibb-setup.exe` that reached them by a channel other than the zip, extracts the
+//! release, and runs `ibb-setup.exe` from that folder in an administrator's console. The setup then:
+//!
+//! 1. restricts every later DLL load to System32 before it loads anything (the binary's `main` does it first);
+//! 2. reads the release it carries inside its own image, never a file beside it: the install manifest (`SHA256SUMS`,
+//!    byte for byte what the release generator wrote) and the SHA-256 of `broker.exe`;
+//! 3. derives the client from the one interactive session, prints the account and its SID, and goes on only when the
+//!    administrator types `yes`; with no interactive session, or more than one, it refuses and says why;
+//! 4. creates a stage under Program Files, born admin-only, copies into it every file the manifest names and
+//!    `broker.exe`, then reads each copy back and compares it with the release; the extracted folder is not read again;
+//! 5. runs the staged `broker.exe install` with that client. The staged copy is the verified one and sits in an
+//!    admin-only folder, so it passes the install's own trusted-copy check. The stage is removed afterwards.
+//!
+//! `broker.exe` is a member of the release rather than the setup's own image because a running executable can be
+//! renamed and replaced by any process of the same user, so re-reading "this executable" from `Downloads` could
+//! install bytes nobody checked.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::null_mut;
+
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName, WTS_INFO_CLASS,
+    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
+
+use crate::acl::judge_writers;
+use crate::digest::{parse_sha256, sha256, to_hex};
+use crate::install::{self, FILE_CHANGING, MANIFEST};
+use crate::{from_wide_ptr, known_folder, system_path, tree, NAME};
+
+/// The executable the stage runs: the service's binary, whose `install` verb does the install itself.
+pub const BROKER: &str = "broker.exe";
+
+/// The stage: owned by Administrators, not inheriting, and only SYSTEM and Administrators hold any right on it. No user
+/// right at all, because nothing but this elevated setup and its child reads it.
+pub const STAGE_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// The release a setup image carries.
+#[derive(Debug)]
+pub struct Release<'a> {
+    /// The install manifest's text, exactly as the generator wrote it.
+    pub manifest: &'a str,
+    pub manifest_sha256: [u8; 32],
+    /// Every file the stage receives, relative to the release folder, with its SHA-256: `broker.exe` first, then each
+    /// file the manifest names.
+    pub files: Vec<([u8; 32], PathBuf)>,
+}
+
+/// The release from the text a setup image carries. An empty manifest means a build made without a release, which
+/// never installs.
+pub fn parse_release<'a>(manifest: &'a str, broker_sha256: &str) -> Result<Release<'a>, String> {
+    if manifest.is_empty() && broker_sha256.is_empty() {
+        return Err("this build of ibb-setup carries no release; only a release build installs".into());
+    }
+    let broker = parse_sha256(broker_sha256.trim())
+        .ok_or("the release's broker.exe digest is not 64 hexadecimal digits")?;
+    let mut files = vec![(broker, PathBuf::from(BROKER))];
+    // `parse_manifest` admits only relay.exe and backends\..., so no manifest entry can also be broker.exe.
+    for (hash, entry) in install::parse_manifest(manifest)? {
+        files.push((hash, entry.relative()));
+    }
+    Ok(Release { manifest, manifest_sha256: sha256(manifest.as_bytes())?, files })
+}
+
+/// A Windows session with a signed-in user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionUser {
+    pub session: u32,
+    pub domain: String,
+    pub user: String,
+}
+
+impl SessionUser {
+    /// `DOMAIN\user`, the form `LookupAccountNameW` resolves.
+    pub fn account(&self) -> String {
+        if self.domain.is_empty() {
+            self.user.clone()
+        } else {
+            format!(r"{}\{}", self.domain, self.user)
+        }
+    }
+}
+
+/// The client the broker will serve: the one signed-in session's user. The broker serves exactly one account, so with
+/// two sessions (an RDP session beside the console, or a second user) there is no single answer, and it refuses.
+pub fn pick_client(sessions: &[SessionUser]) -> Result<&SessionUser, String> {
+    match sessions {
+        [] => Err("no user is signed in to this PC; sign in and run this again".into()),
+        [one] => Ok(one),
+        many => Err(format!(
+            "{} sessions have a signed-in user ({}); the broker serves one Windows account, so sign out every session \
+             but the developer's (an RDP session beside the console, another user) and run this again",
+            many.len(),
+            many.iter().map(|s| format!("session {}: {}", s.session, s.account())).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// Every session of this machine with a signed-in user, whatever its state: a disconnected session still runs that
+/// user's programs. Session 0 and the listener sessions carry no user name, so they are not counted.
+pub fn interactive_sessions() -> Result<Vec<SessionUser>, String> {
+    let mut list: *mut WTS_SESSION_INFOW = null_mut();
+    let mut count = 0u32;
+    if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count) } == 0 {
+        return Err(format!("cannot list this PC's sessions (error {})", unsafe {
+            windows_sys::Win32::Foundation::GetLastError()
+        }));
+    }
+    let sessions: Vec<u32> =
+        unsafe { std::slice::from_raw_parts(list, count as usize) }.iter().map(|s| s.SessionId).collect();
+    unsafe { WTSFreeMemory(list as *mut core::ffi::c_void) };
+    let mut out = Vec::new();
+    for id in sessions {
+        let user = session_string(id, WTSUserName)?;
+        if user.is_empty() {
+            continue;
+        }
+        out.push(SessionUser { session: id, domain: session_string(id, WTSDomainName)?, user });
+    }
+    Ok(out)
+}
+
+fn session_string(session: u32, class: WTS_INFO_CLASS) -> Result<String, String> {
+    let mut p: windows_sys::core::PWSTR = null_mut();
+    let mut bytes = 0u32;
+    if unsafe { WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, class, &mut p, &mut bytes) } == 0 {
+        return Err(format!("cannot read session {session} (error {})", unsafe {
+            windows_sys::Win32::Foundation::GetLastError()
+        }));
+    }
+    let s = if p.is_null() { String::new() } else { unsafe { from_wide_ptr(p) } };
+    unsafe { WTSFreeMemory(p as *mut core::ffi::c_void) };
+    Ok(s)
+}
+
+/// Whether the administrator confirmed: the word `yes`, in any letter case, and nothing else.
+pub fn is_yes(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case("yes")
+}
+
+/// `<Program Files>\<NAME>-setup`.
+pub fn stage_dir() -> Result<PathBuf, String> {
+    Ok(known_folder(&FOLDERID_ProgramFiles)?.join(format!("{NAME}-setup")))
+}
+
+/// Removes a stage an earlier run left behind, only when nobody but SYSTEM, Administrators and TrustedInstaller could
+/// have changed it. Anything else is refused and left in place for a person to read.
+pub fn clear_stale_stage(stage: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(stage).is_err() {
+        return Ok(());
+    }
+    let (owner, aces) = tree::read_dir_security(stage)?;
+    judge_writers(&owner, aces.as_deref(), FILE_CHANGING).map_err(|e| {
+        format!("{}: an earlier run left this folder and it is not admin-only ({e}); read it, then remove it", stage.display())
+    })?;
+    fs::remove_dir_all(stage).map_err(|e| format!("{}: cannot remove the earlier run's stage ({e})", stage.display()))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Creates `stage`, born with `sddl`, copies every file of `release` from `source` into it with the manifest, and then
+/// verifies the copies (`verify_stage`). Subfolders inherit the stage's descriptor.
+pub fn stage_release(source: &Path, stage: &Path, sddl: &str, release: &Release) -> Result<(), String> {
+    tree::create_dir_with(stage, sddl)?;
+    for (_, rel) in &release.files {
+        let from = source.join(rel);
+        let bytes = fs::read(&from).map_err(|e| format!("{}: {e} (is the whole release extracted here?)", from.display()))?;
+        let to = stage.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        write_new(&to, &bytes)?;
+    }
+    write_new(&stage.join(MANIFEST), release.manifest.as_bytes())?;
+    verify_stage(stage, release)
+}
+
+/// Reads every staged copy back and compares it with the release this setup carries, the manifest included.
+pub fn verify_stage(stage: &Path, release: &Release) -> Result<(), String> {
+    for (hash, rel) in &release.files {
+        let path = stage.join(rel);
+        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if sha256(&bytes)? != *hash {
+            return Err(format!(
+                "{}: does not match the release this setup carries; the extracted files are not that release",
+                rel.display()
+            ));
+        }
+    }
+    let path = stage.join(MANIFEST);
+    let manifest = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if sha256(&manifest)? != release.manifest_sha256 {
+        return Err(format!("{}: the staged manifest is not the one this setup carries", path.display()));
+    }
+    Ok(())
+}
+
+/// The environment the elevated child gets, and nothing of the console's: `SystemRoot`, `windir` and `SystemDrive`,
+/// all derived from the Windows directory the system reports. `SystemDrive` is needed because known-folder resolution
+/// expands it: without it `ProgramData` resolves to nothing (measured 2026-11-17, and the install failed with
+/// `SHGetKnownFolderPath` error 3 in the sandbox run).
+pub fn child_environment(windows: &str) -> Result<Vec<(&'static str, String)>, String> {
+    let drive = windows
+        .get(..2)
+        .filter(|d| d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':')
+        .ok_or_else(|| format!("the Windows directory `{windows}` does not start with a drive letter"))?;
+    Ok(vec![("SystemRoot", windows.to_string()), ("windir", windows.to_string()), ("SystemDrive", drive.to_string())])
+}
+
+/// The staged `broker.exe` with `args`, the stage as its current folder and the environment of `child_environment`, so
+/// nothing of the console's environment reaches the elevated child. The staged copy is the verified one in an
+/// admin-only folder, which is what the broker's elevated verbs require of the copy they run from.
+fn run_staged(stage: &Path, args: &[&str], what: &str) -> Result<(), String> {
+    let windows = system_path(GetSystemWindowsDirectoryW)?;
+    let status = Command::new(stage.join(BROKER))
+        .args(args)
+        .current_dir(stage)
+        .env_clear()
+        .envs(child_environment(&windows)?)
+        .status()
+        .map_err(|e| format!("cannot start the staged {BROKER} ({e})"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the {what} failed (exit {}); its messages are above", status.code().unwrap_or(-1)))
+    }
+}
+
+/// The staged `broker.exe install`, with the derived client.
+pub fn run_staged_install(stage: &Path, release: &Release, client_sid: &str) -> Result<(), String> {
+    let source = stage.to_string_lossy();
+    let hash = to_hex(&release.manifest_sha256);
+    run_staged(stage, &["install", "--source", &source, "--manifest-sha256", &hash, "--client-sid", client_sid], "install")
+}
+
+/// The staged `broker.exe uninstall --provider-revoked`. The administrator states the revocation: the broker
+/// cannot tell whether a grant was revoked at its provider, so the setup asks and passes the answer on.
+pub fn run_staged_uninstall(stage: &Path) -> Result<(), String> {
+    run_staged(stage, &["uninstall", "--provider-revoked"], "uninstall")
+}
+
+/// The command that connects Claude Code to one installed MCP backend, at user scope, for the developer to run in an
+/// ordinary (not elevated) console. The setup never writes the user's Claude Code configuration itself: that file is
+/// the user's and Claude Code's, and an elevated write into a user-writable profile can be redirected by whoever writes that profile. The
+/// syntax is the vendor's (`claude mcp add [options] <name> -- <command> [args...]`, code.claude.com/docs/en/mcp), and the
+/// double-quoted path reads the same in cmd and PowerShell.
+pub fn claude_add_line(relay: &Path, backend: &str) -> String {
+    format!("claude mcp add --scope user --transport stdio {backend} -- \"{}\" {backend}", relay.display())
+}
+
+/// What the developer does after the install: one Claude Code command per MCP backend, and the names of the ssh-agent
+/// backends whose generated key's public line the setup prints. Read from the installed tree's own configuration.
+pub fn next_steps(root: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let (_, backends, agents) = crate::config::load(root)?;
+    let relay = root.join(install::RELAY);
+    let lines = backends.iter().map(|(name, _)| claude_add_line(&relay, name)).collect();
+    let keys = agents.iter().filter(|(_, a)| !a.generated.is_empty()).map(|(name, _)| name.clone()).collect();
+    Ok((lines, keys))
+}
+
+/// The installed `broker.exe ssh-key show` for one backend, with the same confined environment as the install.
+pub fn show_generated_key(root: &Path, backend: &str) -> Result<(), String> {
+    let windows = system_path(GetSystemWindowsDirectoryW)?;
+    let status = Command::new(root.join(BROKER))
+        .args(["ssh-key", "show", "--backend", backend])
+        .current_dir(root)
+        .env_clear()
+        .envs(child_environment(&windows)?)
+        .status()
+        .map_err(|e| format!("cannot start the installed {BROKER} ({e})"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("ssh-key show for {backend} failed (exit {})", status.code().unwrap_or(-1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn manifest(relay: &[u8], conf: &[u8]) -> String {
+        format!(
+            "{}  relay.exe\n{}  backends\\g.conf\n",
+            to_hex(&sha256(relay).unwrap()),
+            to_hex(&sha256(conf).unwrap())
+        )
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("ibb-setup-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    /// Unelevated, the owner a test may set is its own user, so the stage's descriptor names that SID.
+    fn user_stage_sddl() -> String {
+        // Tests run in parallel, so each probe folder needs its own name.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let probe = scratch(&format!("owner-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        fs::create_dir(&probe).unwrap();
+        let user = tree::read_dir_security(&probe).unwrap().0;
+        fs::remove_dir(&probe).unwrap();
+        STAGE_SDDL.replace("O:BA", &format!("O:{user}")).replace(";;;BA)", &format!(";;;{user})"))
+    }
+
+    fn release_folder(tag: &str, broker: &[u8], relay: &[u8], conf: &[u8]) -> PathBuf {
+        let src = scratch(tag);
+        fs::create_dir_all(src.join("backends")).unwrap();
+        fs::write(src.join(BROKER), broker).unwrap();
+        fs::write(src.join("relay.exe"), relay).unwrap();
+        fs::write(src.join("backends").join("g.conf"), conf).unwrap();
+        src
+    }
+
+    #[test]
+    fn a_build_without_a_release_never_installs() {
+        let e = parse_release("", "").unwrap_err();
+        assert!(e.contains("carries no release"), "{e}");
+    }
+
+    #[test]
+    fn half_a_release_or_a_bad_digest_is_refused() {
+        let m = manifest(b"r", b"c");
+        assert!(parse_release(&m, "").is_err());
+        assert!(parse_release(&m, "xyz").is_err());
+        assert!(parse_release("", H).is_err());
+        // A manifest naming broker.exe is not an install manifest.
+        assert!(parse_release(&format!("{H}  broker.exe\n{m}"), H).is_err());
+    }
+
+    #[test]
+    fn the_release_puts_the_broker_first_and_hashes_the_manifest_as_written() {
+        let m = manifest(b"r", b"c");
+        let r = parse_release(&m, &format!(" {H}\n")).unwrap();
+        assert_eq!(r.files[0], ([0u8; 32], PathBuf::from(BROKER)));
+        assert_eq!(r.files[1].1, PathBuf::from("relay.exe"));
+        assert_eq!(r.files[2].1, Path::new("backends").join("g.conf"));
+        assert_eq!(r.manifest_sha256, sha256(m.as_bytes()).unwrap());
+    }
+
+    fn user(session: u32, name: &str) -> SessionUser {
+        SessionUser { session, domain: "PC".into(), user: name.into() }
+    }
+
+    #[test]
+    fn exactly_one_signed_in_session_names_the_client() {
+        assert!(pick_client(&[]).unwrap_err().contains("no user is signed in"));
+        assert_eq!(pick_client(&[user(1, "dev")]).unwrap().account(), r"PC\dev");
+        let e = pick_client(&[user(1, "dev"), user(3, "dev")]).unwrap_err();
+        assert!(e.contains("2 sessions") && e.contains(r"session 3: PC\dev"), "{e}");
+        assert_eq!(SessionUser { session: 1, domain: String::new(), user: "dev".into() }.account(), "dev");
+    }
+
+    #[test]
+    fn this_machine_lists_at_least_the_session_running_the_test() {
+        // The test runs in a signed-in session, so the list cannot be empty and every entry carries a user.
+        let s = interactive_sessions().unwrap();
+        assert!(!s.is_empty());
+        assert!(s.iter().all(|u| !u.user.is_empty() && u.session != 0), "{s:?}");
+    }
+
+    #[test]
+    fn the_child_environment_is_three_system_values_with_the_drive_derived() {
+        let env = child_environment(r"C:\Windows").unwrap();
+        assert_eq!(
+            env,
+            vec![("SystemRoot", r"C:\Windows".into()), ("windir", r"C:\Windows".into()), ("SystemDrive", "C:".into())]
+        );
+        assert_eq!(child_environment(r"D:\WIN").unwrap()[2].1, "D:");
+        assert!(child_environment(r"\\server\share").is_err());
+        assert!(child_environment("").is_err());
+    }
+
+    #[test]
+    fn a_child_with_that_environment_sees_the_system_drive() {
+        // The measured failure: known-folder resolution expands %SystemDrive%, so a child given exactly this
+        // environment must see it. The resolution itself is exercised by the setup's sandbox run.
+        let windows = system_path(GetSystemWindowsDirectoryW).unwrap();
+        let out = Command::new(Path::new(&windows).join("System32").join("cmd.exe"))
+            .args(["/d", "/c", "echo %SystemDrive%"])
+            .env_clear()
+            .envs(child_environment(&windows).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), &windows[..2]);
+    }
+
+    #[test]
+    fn the_claude_code_line_names_the_backend_twice_and_quotes_the_relay() {
+        let relay = Path::new(r"C:\Program Files\identity-boundary-broker\relay.exe");
+        assert_eq!(
+            claude_add_line(relay, "example-gw"),
+            "claude mcp add --scope user --transport stdio example-gw -- \
+             \"C:\\Program Files\\identity-boundary-broker\\relay.exe\" example-gw"
+        );
+    }
+
+    #[test]
+    fn only_the_word_yes_confirms() {
+        for a in ["yes", "YES\r\n", " Yes \n"] {
+            assert!(is_yes(a), "{a:?}");
+        }
+        for a in ["", "y", "si", "yes please", "no"] {
+            assert!(!is_yes(a), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_matching_release_is_staged_and_verified() {
+        let (broker, relay, conf) = (b"broker image".as_slice(), b"relay image".as_slice(), b"program = x\n".as_slice());
+        let src = release_folder("ok-src", broker, relay, conf);
+        let m = manifest(relay, conf);
+        let bh = to_hex(&sha256(broker).unwrap());
+        let r = parse_release(&m, &bh).unwrap();
+        let stage = scratch("ok-stage");
+        let outcome = stage_release(&src, &stage, &user_stage_sddl(), &r);
+        let staged_manifest = fs::read_to_string(stage.join(MANIFEST));
+        let protected = tree::read_security(&stage, true).map(|s| s.protected);
+        let _ = fs::remove_dir_all(&stage);
+        fs::remove_dir_all(&src).unwrap();
+        outcome.unwrap();
+        assert_eq!(staged_manifest.unwrap(), m);
+        assert!(protected.unwrap());
+    }
+
+    #[test]
+    fn a_changed_member_or_a_missing_one_is_refused() {
+        let (broker, relay, conf) = (b"broker image".as_slice(), b"relay image".as_slice(), b"program = x\n".as_slice());
+        let m = manifest(relay, conf);
+        let bh = to_hex(&sha256(broker).unwrap());
+        let r = parse_release(&m, &bh).unwrap();
+        let sddl = user_stage_sddl();
+
+        // Sabotage: a relay.exe that is not the release's.
+        let src = release_folder("bad-src", broker, b"planted relay", conf);
+        let stage = scratch("bad-stage");
+        let e = stage_release(&src, &stage, &sddl, &r).unwrap_err();
+        let _ = fs::remove_dir_all(&stage);
+        assert!(e.starts_with("relay.exe: does not match"), "{e}");
+
+        // Sabotage: a broker.exe that is not the release's.
+        fs::write(src.join(BROKER), b"planted broker").unwrap();
+        fs::write(src.join("relay.exe"), relay).unwrap();
+        let e = stage_release(&src, &stage, &sddl, &r).unwrap_err();
+        let _ = fs::remove_dir_all(&stage);
+        assert!(e.starts_with("broker.exe: does not match"), "{e}");
+
+        // A member missing from the extracted folder.
+        fs::write(src.join(BROKER), broker).unwrap();
+        fs::remove_file(src.join("backends").join("g.conf")).unwrap();
+        let e = stage_release(&src, &stage, &sddl, &r).unwrap_err();
+        let _ = fs::remove_dir_all(&stage);
+        fs::remove_dir_all(&src).unwrap();
+        assert!(e.contains("is the whole release extracted here"), "{e}");
+    }
+
+    #[test]
+    fn a_copy_changed_after_staging_is_caught_by_the_verification() {
+        let (broker, relay, conf) = (b"broker image".as_slice(), b"relay image".as_slice(), b"program = x\n".as_slice());
+        let src = release_folder("late-src", broker, relay, conf);
+        let m = manifest(relay, conf);
+        let r = parse_release(&m, &to_hex(&sha256(broker).unwrap())).unwrap();
+        let stage = scratch("late-stage");
+        stage_release(&src, &stage, &user_stage_sddl(), &r).unwrap();
+        fs::write(stage.join("relay.exe"), b"swapped").unwrap();
+        let swapped = verify_stage(&stage, &r);
+        fs::write(stage.join("relay.exe"), relay).unwrap();
+        fs::write(stage.join(MANIFEST), b"other manifest").unwrap();
+        let other_manifest = verify_stage(&stage, &r);
+        let _ = fs::remove_dir_all(&stage);
+        fs::remove_dir_all(&src).unwrap();
+        assert!(swapped.unwrap_err().starts_with("relay.exe: does not match"));
+        assert!(other_manifest.unwrap_err().contains("staged manifest is not the one"));
+    }
+
+    #[test]
+    fn an_existing_stage_is_never_adopted_and_a_stale_one_a_user_could_change_is_kept() {
+        let m = manifest(b"r", b"c");
+        let r = parse_release(&m, H).unwrap();
+        let stage = scratch("exists");
+        fs::create_dir(&stage).unwrap();
+        let e = stage_release(Path::new("unused"), &stage, &user_stage_sddl(), &r).unwrap_err();
+        // A folder the test's own user owns is what an unprivileged writer would leave: it is refused and kept.
+        let stale = clear_stale_stage(&stage);
+        let kept = stage.exists();
+        fs::remove_dir_all(&stage).unwrap();
+        assert!(e.contains("already exists"), "{e}");
+        assert!(stale.unwrap_err().contains("not admin-only"));
+        assert!(kept);
+        assert_eq!(clear_stale_stage(&stage), Ok(()));
+    }
+}

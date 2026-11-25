@@ -1,0 +1,1249 @@
+# BrokerInstallSource.ps1
+# surface: none library (dot-source) - a machine's install source for the credential broker, built from that machine's
+# profile: the account table, the files generated from it, and the ACCOUNT CHECK that refuses a source whose backends
+# cross accounts.
+#
+# Why a check and not only a generator: the wall between the Google accounts lives in two configuration files, and the
+# broker's code is right whichever stored names they carry. One account's backend reading another's `GW_<OTHER>_*`
+# secrets would run on the other account's OAuth client, and no test of the code would see it. So the check reads the
+# bytes the MANIFEST pins (the manifest whose SHA-256 the administrator types at install) and judges each backend
+# against the table:
+#   - every stored secret name carries the backend's own prefix (case-insensitive: the store is `NAME.dpapi` files on
+#     a case-insensitive file system), so a bare `secret = NAME` stored under the role name refuses too;
+#   - its `--context` argument is given once, as `--context <value>`, and is the table's context for that backend;
+#   - the parameter file it names is in the source, declares that context, and every context there keeps its
+#     attachments in its OWN backend's data folder; ports are distinct;
+#   - the backends in the source are exactly the table's, plus, each only when the source carries it: each of the
+#     profile's Python program backends, whose conf must equal the one generated from its entry and whose pinned files
+#     must sit at their pins; each of the profile's `ssh-agent` backends, whose conf must equal the one generated from its
+#     table; each of the profile's Node program backends, whose conf must equal the one generated from its entry and whose
+#     tree must be exactly the one its pins make; and the rollback arm's probe, whose conf and every file are fixed here.
+# A key spelled `secret` in another letter case refuses here even though the broker would refuse it too: the check never
+# lets a line through that its own reading and the broker's could disagree on.
+#
+# Account names and domains are NOT here: they live in the admin-only rules file the administrator installs.
+#
+# What a machine adds to this generator is DATA, never code. The rule has two halves:
+#   - The generator never dot-sources, imports or evaluates a file named by the profile, whether it sits beside the
+#     profile or is pinned where it lives elsewhere.
+#   - Code a profile names reaches an install only as bytes staged under the signed source manifest, or runs as a
+#     separate pinned program. It never runs inside the generator.
+
+. (Join-Path $PSScriptRoot 'NpmClosure.ps1')
+
+# What is true only of one machine comes from a PROFILE, a JSON file holding data only. JSON and not a .psd1 because the
+# generated files follow the key order, and `ConvertFrom-Json -AsHashtable` keeps it at every level (measured on pwsh
+# 7.6.10). The caller sets `$BrokerProfilePath` before dot-sourcing. There is no default: this repo is meant to be
+# published, and a machine's profile ties its accounts together, so it lives with that machine. A missing key throws,
+# so a profile cannot leave a value unset.
+if (-not $BrokerProfilePath) { throw 'falta el perfil: asigna $BrokerProfilePath = <ruta del perfil JSON> antes de cargar BrokerInstallSource.ps1 (los scripts lo reciben como -ProfilePath)' }
+$BrokerProfile = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($BrokerProfilePath)) | ConvertFrom-Json -AsHashtable
+function Get-BrokerProfileValue([string]$Name) {
+  if (-not $BrokerProfile.Contains($Name)) { throw "${BrokerProfilePath}: el perfil no declara '$Name'" }
+  $BrokerProfile[$Name]
+}
+
+# A file the profile names takes a path RELATIVE to the profile's own folder, never a rooted one, so a profile and the
+# files beside it move together. `..` may still reach a file that lives elsewhere and is pinned where it is.
+function Resolve-BrokerProfileFile([string]$Rel) {
+  if ([string]::IsNullOrWhiteSpace($Rel) -or [IO.Path]::IsPathRooted($Rel)) { throw "${BrokerProfilePath}: '$Rel' no es una ruta relativa a la carpeta del perfil" }
+  [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($BrokerProfilePath)), $Rel))
+}
+
+# The bytes of a file the profile pins (`{ Path, Sha256 }`), read ONCE and checked against the pin. The caller parses
+# these bytes and never reads the file again, so a file swapped after the check is never the one used. The profile is
+# signed by digest, so a change to a pinned file is a change to the profile.
+function Read-BrokerProfileFile($Entry) {
+  if ($Entry -isnot [Collections.IDictionary] -or "$($Entry['Sha256'])" -cnotmatch '^[0-9A-F]{64}\z') { throw "${BrokerProfilePath}: un archivo del perfil necesita Path y un Sha256 en mayusculas" }
+  $path = Resolve-BrokerProfileFile $Entry['Path']
+  if (-not [IO.File]::Exists($path)) { throw "${path}: el perfil lo fija y no existe" }
+  Read-PinnedBytes $path $Entry['Sha256']
+}
+
+$BrokerName = 'identity-boundary-broker'
+
+# The folder under `%LOCALAPPDATA%` that holds this machine's broker work: the binaries by hash (`broker-tools\`), the
+# one-key programs by hash (`broker-programs\`) and the install sources the generator writes. The profile gives one
+# folder NAME, never a path, so a profile names no user's home folder and a source built on one account cannot point at
+# another's. A name ending in a dot or a space is refused because Windows drops those, and two names would then reach one
+# folder.
+$BrokerWorkFolder = Get-BrokerProfileValue 'WorkFolder'
+if ("$BrokerWorkFolder" -cnotmatch '^[A-Za-z0-9]([A-Za-z0-9._-]{0,62}[A-Za-z0-9])?\z' -or "$BrokerWorkFolder".Contains('..')) {
+  throw "${BrokerProfilePath}: WorkFolder '$BrokerWorkFolder' no es un nombre de carpeta (letras, digitos, punto, guion y guion bajo, sin '..')"
+}
+function Get-BrokerWorkRoot { [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), $BrokerWorkFolder) }
+# The staged interpreter tree both backends run, and the one parameter file both name, carry a backend's name because
+# the broker accepts nothing else under `backends\`: `config::load` refuses a folder or a `.json` with no `.conf` of its
+# name (`config.rs:329`), and the install's own manifest check does not, so a tree named otherwise passes the manifest
+# and fails the install AFTER the service exists (measured 2026-11-02 14:47, rolled back by the installer). One file
+# because the gate refuses a rules file that names a context its table does not declare, and the rules carry both.
+$BrokerProgramBackend = Get-BrokerProfileValue 'BrokerProgramBackend'
+$BrokerParamsBackend = Get-BrokerProfileValue 'BrokerParamsBackend'
+$BrokerPythonSha256 = Get-BrokerProfileValue 'BrokerPythonSha256'
+
+# The Google ambits come from ONE table, which the profile names with its SHA-256 (`GoogleContextsTable`). A machine whose
+# Google proxy already runs from such a table pins that file where it is, so the broker and the proxy read one copy.
+# Mode, port, tools and attachment retention are READ from it, never typed here: a second typed copy is what drifts.
+# What stays in the profile is only what the broker adds - which backend folder carries which context, and the
+# stored-name prefix of its secrets - and the table's own credential names must carry that prefix, so a prefix in the
+# profile cannot disagree with the table.
+$BrokerGoogleContextsTable = Get-BrokerProfileValue 'GoogleContextsTable'
+$BrokerGoogleContextsPath = Resolve-BrokerProfileFile $BrokerGoogleContextsTable['Path']
+$BrokerBackends = Get-BrokerProfileValue 'BrokerBackends'
+
+# The rollback arm's PROBE backend: a backend that
+# `broker backend add` accepts and the service's load refuses, so `broker backend enable` must roll back and bring the
+# serving backends back as they were. It works BECAUSE the two checks read different things: add's `checked_source`
+# judges only the FILES the manifest installs, while the service's `config::load` lists the program's folder from disk,
+# folders included - so a FOLDER named `pyvenv.cfg` beside the program passes add and fails the load. A broker cut that
+# aligns those two checks needs a new failure for this probe. Its program never runs: the load refuses before any
+# backend starts, the conf names no secret (so enable's store check passes), and the tree carries no login module (so
+# `broker backend login` refuses it). Every file is fixed here, and the check pins the manifest to these bytes.
+$BrokerProbeBackend = 'probe'
+$BrokerProbeFiles = [ordered]@{
+  'python.exe'            = "stub: the probe backend's program, never executed; the service's load refuses this tree first`n"
+  'python313.dll'         = "stub: marks the folder as a CPython program, so the probe is judged as the staged layout is`n"
+  'python313._pth'        = "stub: the ._pth the staged layout carries beside its interpreter`n"
+  'pyvenv.cfg\README.txt' = "The folder holding this file is the probe's failure: config::load lists it beside python.exe and refuses the tree.`n"
+}
+
+function New-BrokerProbeConf($Roots) {
+  (@(
+    "# $BrokerProbeBackend - the rollback arm's probe, generated by the install source; it never serves."
+    "program = $([IO.Path]::Combine($Roots.Install, 'backends', $BrokerProbeBackend, 'python.exe'))"
+    'arg = -I'
+  ) + '') -join "`n"
+}
+
+# The probe's manifest paths with the digest each must have: exactly the files above, nothing else in its tree.
+function Get-BrokerProbePins {
+  $pins = [ordered]@{}
+  foreach ($name in $BrokerProbeFiles.Keys) {
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($BrokerProbeFiles[$name])
+    $pins["backends\$BrokerProbeBackend\$name"] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+  }
+  $pins
+}
+
+# Judges a probe `.conf`: its program, `-I` as its one argument, and no other key (no secret, no env). Returns the refusals.
+function Get-BrokerProbeConfRefusals([string]$Rel, [string]$Text, $Roots) {
+  $out = [Collections.Generic.List[string]]::new()
+  $program = [IO.Path]::Combine($Roots.Install, 'backends', $BrokerProbeBackend, 'python.exe')
+  $args_ = [Collections.Generic.List[string]]::new(); $programs = 0
+  foreach ($p in (Get-BrokerConfPairs $Text)) {
+    $where = "${Rel}:$($p.Line)"
+    if ($null -eq $p.Key) { $out.Add("${where}: no es 'clave = valor'"); continue }
+    switch -CaseSensitive ($p.Key) {
+      'program' { $programs++; if (-not (Test-SamePath $p.Value $program)) { $out.Add("${where}: program es '$($p.Value)', se espera $program") } }
+      'arg' { $args_.Add($p.Value) }
+      default { $out.Add("${where}: la clave '$($p.Key)' no va en la sonda") }
+    }
+  }
+  if ($programs -ne 1) { $out.Add("${Rel}: program aparece $programs veces") }
+  if (($args_ -join ' ') -cne '-I') { $out.Add("${Rel}: los args son '$($args_ -join ' ')', se espera solo '-I'") }
+  ,$out
+}
+
+# The ambit table this source is built from: the profile's pinned Google table, read once and checked against its pin.
+function New-BrokerAmbitTable($Backends = $BrokerBackends) {
+  ConvertTo-BrokerAmbitTable (Read-BrokerProfileFile $BrokerGoogleContextsTable) $BrokerGoogleContextsPath $Backends
+}
+
+# Validates a Google table's bytes ($Path only names them in messages), then joins it with $Backends. Throws on anything
+# it does not expect: a context the broker does not install, a backend the table lacks, a credential name without its
+# backend's prefix, a field of the wrong shape. Returns the ambit table the rest of this file uses (Context, Prefix,
+# Mode, Port, Tools, RetentionS).
+function ConvertTo-BrokerAmbitTable([byte[]]$Bytes, [string]$Path, $Backends = $BrokerBackends) {
+  $doc = (ConvertFrom-StrictUtf8 $Bytes $Path) | ConvertFrom-Json -AsHashtable
+  if ($doc['schema'] -ne 1) { throw "${Path}: schema '$($doc['schema'])', se espera 1" }
+  $ctxs = $doc['contexts']; $creds = $doc['credentials']
+  if ($ctxs -isnot [Collections.IDictionary] -or $creds -isnot [Collections.IDictionary]) { throw "${Path}: falta 'contexts' o 'credentials'" }
+  $byContext = @{}
+  foreach ($b in $Backends.Keys) { $byContext[$Backends[$b].Context] = $b }
+  foreach ($c in $ctxs.Keys) { if (-not $byContext.ContainsKey($c)) { throw "${Path}: el contexto '$c' no tiene backend en el intermediario; agregalo a `$BrokerBackends o sacalo de la tabla" } }
+  $table = [ordered]@{}
+  foreach ($b in $Backends.Keys) {
+    $ctx = $Backends[$b].Context; $prefix = $Backends[$b].Prefix
+    $c = $ctxs[$ctx]
+    if ($c -isnot [Collections.IDictionary]) { throw "${Path}: no declara el contexto '$ctx' del backend $b" }
+    $cr = $creds[$ctx]
+    if ($cr -isnot [Collections.IDictionary] -or $cr['client_id'] -cne "${prefix}CLIENT_ID" -or $cr['client_secret'] -cne "${prefix}CLIENT_SECRET") {
+      throw "${Path}: las credenciales de '$ctx' no son ${prefix}CLIENT_ID / ${prefix}CLIENT_SECRET"
+    }
+    if ($c['mode'] -isnot [string] -or $c['mode'] -notin 'domain', 'exact') { throw "${Path}: '$ctx' tiene un modo inesperado '$($c['mode'])'" }
+    if ($c['port'] -isnot [string] -or $c['port'] -notmatch '^\d{1,5}$') { throw "${Path}: '$ctx' tiene un puerto inesperado '$($c['port'])'" }
+    $tools = @($c['tools'])
+    if ($tools.Count -eq 0 -or @($tools | Where-Object { $_ -isnot [string] -or $_ -notmatch '^[a-z_]+$' }).Count) { throw "${Path}: '$ctx' tiene herramientas inesperadas" }
+    $ret = $c['attachment_retention_s']
+    if ($null -ne $ret -and ($ret -isnot [long] -and $ret -isnot [int] -or $ret -le 0)) { throw "${Path}: '$ctx' tiene una retencion inesperada '$ret'" }
+    $table[$b] = [ordered]@{ Context = $ctx; Prefix = $prefix; Mode = $c['mode']; Port = $c['port']; Tools = $tools; RetentionS = $ret }
+  }
+  $table
+}
+
+function Get-BrokerRoots {
+  # Known folders, never environment variables.
+  [pscustomobject]@{
+    Install = [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'), $BrokerName)
+    State   = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplicationData'), $BrokerName)
+  }
+}
+
+function Get-BrokerDataDir([string]$Backend, $Roots) { [IO.Path]::Combine($Roots.State, 'data', $Backend) }
+
+function Get-BrokerParamsPath($Roots) { [IO.Path]::Combine($Roots.Install, 'backends', "$BrokerParamsBackend.json") }
+
+function New-BrokerBackendConf([string]$Backend, $Roots) {
+  $a = $BrokerAmbits[$Backend]
+  if (-not $a) { throw "$Backend no esta en la tabla de ambitos" }
+  $program = [IO.Path]::Combine($Roots.Install, 'backends', $BrokerProgramBackend, 'python.exe')
+  @(
+    "# $Backend - generated from the install source's ambit table; change the table, never this file."
+    "program = $program"
+    'arg = -I'
+    'arg = -m'
+    'arg = workspace_write_proxy'
+    'arg = --context'
+    "arg = $($a.Context)"
+    'arg = --broker-config'
+    "arg = $(Get-BrokerParamsPath $Roots)"
+    '# Tools that take a local path refuse one: the server would read it from the service''s files, not the client''s.'
+    'env = WORKSPACE_MCP_DISABLE_LOCAL_FILES=true'
+    "secret = GOOGLE_OAUTH_CLIENT_ID from $($a.Prefix)CLIENT_ID public"
+    "secret = GOOGLE_OAUTH_CLIENT_SECRET from $($a.Prefix)CLIENT_SECRET"
+    ''
+  ) -join "`n"
+}
+
+function New-BrokerParamsJson($Roots) {
+  $contexts = [ordered]@{}
+  foreach ($b in $BrokerAmbits.Keys) {
+    $a = $BrokerAmbits[$b]
+    $c = [ordered]@{ mode = $a.Mode; port = $a.Port; attachments = (Get-BrokerDataDir $b $Roots) }
+    if ($null -ne $a.RetentionS) { $c.attachment_retention_s = $a.RetentionS }
+    $c.tools = $a.Tools
+    $contexts[$a.Context] = $c
+  }
+  $doc = [ordered]@{
+    schema   = 1
+    log_dir  = [IO.Path]::Combine($Roots.State, 'logs')
+    contexts = $contexts
+    child    = @([IO.Path]::Combine($Roots.Install, 'backends', $BrokerProgramBackend, 'python.exe'), '-I', '-m', 'main')
+  }
+  ($doc | ConvertTo-Json -Depth 6) + "`n"
+}
+
+# The `ssh-agent` backends: no program, no folder and no parameter file. Every value in a conf is a PIN, taken from
+# that backend's table in the profile's `BrokerSshAgents` list and generated whole, so the check judges each conf by
+# equality with its generated bytes. A profile holds one table per account and host, because a backend's keys sign only
+# for its own pinned hosts, and keeping each account's keys in its own backend is the wall between them. Each table
+# holds:
+# - `Backend`, the backend's name, and `StorePrefix`, the prefix every stored name of its seeds carries.
+# - `Keys`: imported keys, each with the fingerprint its seed must derive. The seeds arrive by the elevated seed import.
+# - `GeneratedKeys`: slots whose seed the service generates on its first start. They carry no fingerprint, because none
+#   exists when the conf is reviewed; the service's ledger pins them.
+# - `HostKeys`: the server's published host keys, each with the fingerprint its publisher documents. They come from two
+#   published sources that agree, never from `ssh-keyscan` or a first connection. The generator refuses a blob whose
+#   computed fingerprint is not its documented one, so a pin edited without its fingerprint stops it.
+# - `KeysNote` and `HostKeysNote`, the two comment lines the conf carries, which say where its pins came from.
+# - `MaxSessions`: no child process per connection, so each session costs a thread.
+# Where a machine's pins came from is that profile's own record, in its two note lines.
+$BrokerSshAgents = @(Get-BrokerProfileValue 'BrokerSshAgents')
+$BrokerSshAgentBackends = @($BrokerSshAgents | ForEach-Object { $_.Backend })
+
+# The table of one ssh-agent backend of the profile, by its name. Throws when the profile has no such backend.
+function Get-BrokerSshAgentTable([string]$Backend) {
+  $t = @($BrokerSshAgents | Where-Object { $_.Backend -ceq $Backend })
+  if ($t.Count -ne 1) { throw "el perfil no tiene un backend ssh-agent '$Backend' (tiene: $($BrokerSshAgentBackends -join ', '))" }
+  $t[0]
+}
+
+# The OpenSSH fingerprint of a base64 wire blob, and the key type the blob names. Throws on a blob that is not base64.
+function Get-SshBlobFacts([string]$Blob) {
+  $bytes = [Convert]::FromBase64String($Blob)
+  $n = (([int]$bytes[0]) -shl 24) -bor (([int]$bytes[1]) -shl 16) -bor (([int]$bytes[2]) -shl 8) -bor ([int]$bytes[3])
+  [pscustomobject]@{
+    Type        = [Text.Encoding]::ASCII.GetString($bytes, 4, [Math]::Min($n, $bytes.Length - 4))
+    Fingerprint = 'SHA256:' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData($bytes)).TrimEnd('=')
+  }
+}
+
+# The refusals of the pin table itself: a host blob whose type or computed fingerprint is not the documented one, a key
+# pin that is not a fingerprint, a stored name without the table's prefix or given twice across both kinds, a comment
+# the broker would refuse, a table with no key or no host key. Against the profile's other ssh-agent tables: a backend
+# name two tables share, and a store prefix that is a prefix of another's, since one stored name could then belong to
+# two backends (the store is case-insensitive). None means the table holds.
+function Get-BrokerSshAgentPinRefusals([Parameter(Mandatory)]$Pins) {
+  $out = [Collections.Generic.List[string]]::new()
+  # Every field is required: an absent list must never read as an empty one.
+  $missing = @('Backend', 'StorePrefix', 'KeysNote', 'HostKeysNote', 'Keys', 'GeneratedKeys', 'HostKeys', 'MaxSessions') |
+    Where-Object { -not $Pins.ContainsKey($_) }
+  if ($missing.Count) { $out.Add("a la tabla le faltan los campos $($missing -join ', ')"); return ,$out }
+  # `\z`, never `$`: in .NET `$` also matches before a final newline, which would let "name`n" through.
+  if ($Pins.Backend -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z') { $out.Add("el backend '$($Pins.Backend)' no es un nombre de backend") }
+  # One conf, one rule: the ssh-agent backend never takes the name of another fixed backend or of an ambit backend, or
+  # its conf would be judged under two rules.
+  $taken = @($BrokerProbeBackend, $BrokerProgramBackend, $BrokerParamsBackend) +
+    @(if ($BrokerAmbits) { $BrokerAmbits.Keys }) + $BrokerApiKeyBackendNames + $BrokerPythonProgramNames + $BrokerNodeProgramNames
+  if ($taken -ccontains $Pins.Backend) { $out.Add("el backend '$($Pins.Backend)' ya es el nombre de otro backend de la fuente") }
+  if ($Pins.StorePrefix -cnotmatch '^[A-Z][A-Z0-9_]*_\z') { $out.Add("el prefijo '$($Pins.StorePrefix)' no es un prefijo de nombre guardado") }
+  if (@($BrokerSshAgents | Where-Object { $_.Backend -ceq $Pins.Backend }).Count -gt 1) { $out.Add("el perfil tiene mas de una tabla ssh-agent llamada '$($Pins.Backend)'") }
+  foreach ($other in @($BrokerSshAgents | Where-Object { $_.Backend -cne $Pins.Backend })) {
+    $a = "$($Pins.StorePrefix)".ToUpperInvariant(); $b = "$($other.StorePrefix)".ToUpperInvariant()
+    if ($a.StartsWith($b, [StringComparison]::Ordinal) -or $b.StartsWith($a, [StringComparison]::Ordinal)) {
+      $out.Add("el prefijo '$($Pins.StorePrefix)' se pisa con el de $($other.Backend) ('$($other.StorePrefix)')")
+    }
+  }
+  foreach ($note in @($Pins.KeysNote, $Pins.HostKeysNote)) {
+    if ([string]::IsNullOrWhiteSpace($note) -or $note -match '[\r\n]') { $out.Add('una nota del conf falta o tiene un salto de linea') }
+  }
+  foreach ($h in $Pins.HostKeys) {
+    try { $f = Get-SshBlobFacts $h.Blob } catch { $out.Add("clave de host $($h.Type): el blob no es base64"); continue }
+    if ($f.Type -cne $h.Type) { $out.Add("clave de host $($h.Type): el blob es de tipo '$($f.Type)'") }
+    if ($f.Fingerprint -cne $h.Fingerprint) { $out.Add("clave de host $($h.Type): el blob da $($f.Fingerprint), la documentada es $($h.Fingerprint)") }
+  }
+  if (@($Pins.HostKeys).Count -eq 0) { $out.Add('la tabla no tiene ninguna clave de host') }
+  if (@($Pins.HostKeys | ForEach-Object Type | Sort-Object -Unique).Count -ne @($Pins.HostKeys).Count) { $out.Add('un tipo de clave de host aparece dos veces') }
+  foreach ($k in $Pins.Keys) {
+    if ($k.Fingerprint -cnotmatch '^SHA256:[A-Za-z0-9+/]{43}\z') { $out.Add("clave $($k.Comment): '$($k.Fingerprint)' no es una huella SHA256") }
+  }
+  $all = @($Pins.Keys) + @($Pins.GeneratedKeys)
+  if ($all.Count -eq 0) { $out.Add('la tabla no tiene ninguna clave, ni importada ni generada') }
+  foreach ($k in $all) {
+    # The broker's own shape for a stored name (`is_env_name`), so the generator refuses what the service would.
+    if ($k.Store -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add("clave $($k.Comment): '$($k.Store)' no es un nombre guardado que el broker acepte") }
+    if (-not $k.Store.StartsWith($Pins.StorePrefix, [StringComparison]::Ordinal)) { $out.Add("clave $($k.Comment): el nombre guardado '$($k.Store)' no lleva el prefijo $($Pins.StorePrefix)") }
+    if ($k.Comment -cnotmatch '^[!-~]+\z') { $out.Add("clave $($k.Comment): el comentario no es ASCII imprimible sin espacios") }
+  }
+  if (@($all | ForEach-Object { $_.Store.ToUpperInvariant() } | Sort-Object -Unique).Count -ne $all.Count) { $out.Add('un nombre guardado aparece dos veces') }
+  ,$out
+}
+
+function New-BrokerSshAgentConf([Parameter(Mandatory)]$Pins) {
+  $bad = Get-BrokerSshAgentPinRefusals $Pins
+  if ($bad.Count) { throw "los pines de $($Pins.Backend) no se sostienen: $($bad -join '; ')" }
+  $lines = @(
+    "# $($Pins.Backend) - generated by the install source; change BrokerInstallSource.ps1, never this file."
+    "kind = ssh-agent"
+    "# $($Pins.KeysNote)"
+  )
+  foreach ($k in $Pins.Keys) { $lines += "key = $($k.Store) $($k.Fingerprint) $($k.Comment)" }
+  foreach ($k in $Pins.GeneratedKeys) { $lines += "generated-key = $($k.Store) $($k.Comment)" }
+  $lines += "# $($Pins.HostKeysNote)"
+  foreach ($h in $Pins.HostKeys) { $lines += "# $($h.Type) $($h.Fingerprint)"; $lines += "host-key = $($h.Blob)" }
+  $lines += "max-sessions = $($Pins.MaxSessions)"
+  ($lines + '') -join "`n"
+}
+
+# Judges an ssh-agent backend's `.conf` against its table: it must be exactly the generated one, since every value in it
+# is a pin. Returns the refusals.
+function Get-BrokerSshAgentConfRefusals([string]$Rel, [string]$Text, [Parameter(Mandatory)]$Pins) {
+  $out = [Collections.Generic.List[string]]::new()
+  try { $want = New-BrokerSshAgentConf $Pins } catch { $out.Add("${Rel}: $($_.Exception.Message)"); return ,$out }
+  if ($Text -cne $want) {
+    $got = @($Text -split "`n"); $exp = @($want -split "`n")
+    $i = 0; while ($i -lt [Math]::Min($got.Count, $exp.Count) -and $got[$i] -ceq $exp[$i]) { $i++ }
+    $out.Add("${Rel}: difiere del generado desde los pines, desde la linea $($i + 1); se espera '$(if ($i -lt $exp.Count) { $exp[$i] })'")
+  }
+  ,$out
+}
+
+# A broker binary a source carries or runs, taken from the folder named by its SHA-256 and re-hashed before use. Never
+# `target\release`: the next build overwrites it, and the MSVC linker stamps every build,
+# so a source built from there cannot be rebuilt byte for byte once anything is recompiled.
+function Get-PinnedBrokerBinary([string]$Name, [string]$Sha256) {
+  $sha = $Sha256.ToUpperInvariant()
+  if ($sha -cnotmatch '^[0-9A-F]{64}$') { throw "'$Sha256' no es un SHA-256" }
+  $path = [IO.Path]::Combine((Get-BrokerWorkRoot), 'broker-tools', $sha, $Name)
+  if (-not [IO.File]::Exists($path)) { throw "$path no existe; copia el binario a su carpeta por hash primero" }
+  $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($path)))
+  if ($got -cne $sha) { throw "$path hashea $got, no $sha" }
+  $path
+}
+
+# The one-key PROGRAM backends, so a person can add a one-key provider quickly: each is ONE reviewed program file the
+# service runs with ONE stored key in its environment. The class is unified here, in the generator and the check, never
+# in the review: every program is reviewed and pinned by hash, and each new one gets its own review. Each entry of the
+# profile's `BrokerApiKeyBackends` list holds:
+# - `Backend`, its name, and `StorePrefix`, the prefix its stored key carries; no other prefix of the profile overlaps it.
+# - `Program`, the one file name under `backends\<Backend>\`, and `ProgramSha256`, its pin.
+# - `Args`, the program's arguments in order, and `Env`, fixed non-secret variables (name to value).
+# - `SecretEnv`, the variable the program reads its key from, and `SecretStore`, the one stored blob that feeds it.
+# - `ReviewedHost`: the provider host the program was REVIEWED to reach. It is review data. The broker does not enforce
+#   it; the binding is the reviewed code. An unreviewed program never enters this list as-is.
+$BrokerApiKeyBackends = @(Get-BrokerProfileValue 'BrokerApiKeyBackends')
+$BrokerApiKeyBackendNames = @($BrokerApiKeyBackends | ForEach-Object { $_.Backend })
+
+# The table of one one-key backend of the profile, by its name. Throws when the profile has no such backend.
+function Get-BrokerApiKeyTable([string]$Backend) {
+  $t = @($BrokerApiKeyBackends | Where-Object { $_.Backend -ceq $Backend })
+  if ($t.Count -ne 1) { throw "el perfil no tiene un backend de una clave '$Backend' (tiene: $($BrokerApiKeyBackendNames -join ', '))" }
+  $t[0]
+}
+
+# Every stored-name prefix the profile already gives another backend, so a one-key backend's prefix overlaps none.
+function Get-BrokerOtherStorePrefixes([string]$Except) {
+  @(@($BrokerBackends.Values | ForEach-Object { $_.Prefix }) +
+    @($BrokerSshAgents | ForEach-Object { $_.StorePrefix }) +
+    @($BrokerApiKeyBackends | Where-Object { $_.Backend -cne $Except } | ForEach-Object { $_.StorePrefix }) +
+    @($BrokerPythonPrograms | Where-Object { $_.Backend -cne $Except } | ForEach-Object { $_.StorePrefix }) +
+    @($BrokerNodePrograms | Where-Object { $_.Backend -cne $Except } | ForEach-Object { $_.StorePrefix }) | Where-Object { $_ })
+}
+
+# The refusals of one entry. None means the entry holds.
+function Get-BrokerApiKeyPinRefusals([Parameter(Mandatory)]$Pins) {
+  $out = [Collections.Generic.List[string]]::new()
+  $missing = @('Backend', 'StorePrefix', 'Program', 'ProgramSha256', 'Args', 'Env', 'SecretEnv', 'SecretStore', 'ReviewedHost') |
+    Where-Object { -not $Pins.ContainsKey($_) }
+  if ($missing.Count) { $out.Add("a la entrada le faltan los campos $($missing -join ', ')"); return ,$out }
+  $b = $Pins.Backend
+  if ($b -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z') { $out.Add("el backend '$b' no es un nombre de backend") }
+  $taken = @($BrokerProbeBackend, $BrokerProgramBackend, $BrokerParamsBackend) +
+    @(if ($BrokerAmbits) { $BrokerAmbits.Keys }) + $BrokerSshAgentBackends + $BrokerPythonProgramNames + $BrokerNodeProgramNames
+  if ($taken -ccontains $b) { $out.Add("el backend '$b' ya es el nombre de otro backend de la fuente") }
+  if (@($BrokerApiKeyBackends | Where-Object { $_.Backend -ceq $b }).Count -gt 1) { $out.Add("el perfil tiene mas de una entrada de una clave llamada '$b'") }
+  if ($Pins.StorePrefix -cnotmatch '^[A-Z][A-Z0-9_]*_\z') { $out.Add("el prefijo '$($Pins.StorePrefix)' no es un prefijo de nombre guardado") }
+  else {
+    $mine = $Pins.StorePrefix.ToUpperInvariant()
+    foreach ($o in (Get-BrokerOtherStorePrefixes $b)) {
+      $other = "$o".ToUpperInvariant()
+      if ($mine.StartsWith($other, [StringComparison]::Ordinal) -or $other.StartsWith($mine, [StringComparison]::Ordinal)) { $out.Add("el prefijo '$($Pins.StorePrefix)' se pisa con '$o', de otro backend") }
+    }
+  }
+  if ($Pins.Program -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.exe\z') { $out.Add("el programa '$($Pins.Program)' no es un nombre de archivo .exe") }
+  if ($Pins.ProgramSha256 -cnotmatch '^[0-9A-F]{64}\z') { $out.Add("el pin del programa '$($Pins.ProgramSha256)' no es un SHA-256 en mayusculas") }
+  foreach ($a in @($Pins.Args)) { if ($a -isnot [string] -or $a -match '[\r\n]') { $out.Add('un argumento no es texto de una linea') } }
+  foreach ($k in @($Pins.Env.Keys)) {
+    if ($k -cnotmatch '^[A-Z_][A-Z0-9_]{0,127}\z') { $out.Add("la variable '$k' no es un nombre de variable") }
+    if ("$($Pins.Env[$k])" -match '[\r\n]') { $out.Add("la variable '$k' tiene un salto de linea") }
+    if ($k -ceq $Pins.SecretEnv) { $out.Add("la variable '$k' es la de la clave; la clave entra solo por su secreto") }
+  }
+  if ($Pins.SecretEnv -cnotmatch '^[A-Z_][A-Z0-9_]{0,127}\z') { $out.Add("la variable de la clave '$($Pins.SecretEnv)' no es un nombre de variable") }
+  # The broker's own shape for a stored name (`is_env_name`), and the entry's own prefix.
+  if ($Pins.SecretStore -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add("el nombre guardado '$($Pins.SecretStore)' no es uno que el broker acepte") }
+  elseif (-not $Pins.SecretStore.StartsWith($Pins.StorePrefix, [StringComparison]::Ordinal)) { $out.Add("el nombre guardado '$($Pins.SecretStore)' no lleva el prefijo $($Pins.StorePrefix)") }
+  # One stored key feeds one backend: no other entry names the same blob.
+  $same = @($BrokerApiKeyBackends | Where-Object { $_.Backend -cne $b -and "$($_.SecretStore)".ToUpperInvariant() -ceq "$($Pins.SecretStore)".ToUpperInvariant() })
+  if ($same.Count) { $out.Add("el nombre guardado '$($Pins.SecretStore)' ya alimenta a $($same[0].Backend); una clave alimenta un solo backend") }
+  if ($Pins.ReviewedHost -cnotmatch '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?)+\z') { $out.Add("el host revisado '$($Pins.ReviewedHost)' no es un nombre de host") }
+  ,$out
+}
+
+function New-BrokerApiKeyConf([Parameter(Mandatory)]$Pins, $Roots) {
+  $bad = Get-BrokerApiKeyPinRefusals $Pins
+  if ($bad.Count) { throw "la entrada $($Pins.Backend) no se sostiene: $($bad -join '; ')" }
+  $tree = [IO.Path]::Combine($Roots.Install, 'backends', $Pins.Backend)
+  $lines = @(
+    "# $($Pins.Backend) - generated by the install source; change BrokerInstallSource.ps1, never this file."
+    "# Reviewed to reach $($Pins.ReviewedHost) only. The broker does not enforce that host; the reviewed program does."
+    "program = $([IO.Path]::Combine($tree, $Pins.Program))"
+  )
+  foreach ($a in @($Pins.Args)) { $lines += "arg = $a" }
+  foreach ($k in @($Pins.Env.Keys)) { $lines += "env = $k=$($Pins.Env[$k])" }
+  $lines += "secret = $($Pins.SecretEnv) from $($Pins.SecretStore)"
+  ($lines + '') -join "`n"
+}
+
+# Judges a one-key backend's `.conf` against its entry: it must be exactly the generated one. Returns the refusals.
+function Get-BrokerApiKeyConfRefusals([string]$Rel, [string]$Text, [Parameter(Mandatory)]$Pins, $Roots) {
+  $out = [Collections.Generic.List[string]]::new()
+  try { $want = New-BrokerApiKeyConf $Pins $Roots } catch { $out.Add("${Rel}: $($_.Exception.Message)"); return ,$out }
+  if ($Text -cne $want) {
+    $got = @($Text -split "`n"); $exp = @($want -split "`n")
+    $i = 0; while ($i -lt [Math]::Min($got.Count, $exp.Count) -and $got[$i] -ceq $exp[$i]) { $i++ }
+    $out.Add("${Rel}: difiere del generado, desde la linea $($i + 1); se espera '$(if ($i -lt $exp.Count) { $exp[$i] })'")
+  }
+  ,$out
+}
+
+# Judges a one-key backend's tree in the manifest: exactly one file, its program, at its pin in the manifest AND on disk.
+function Get-BrokerApiKeyTreeRefusals([Parameter(Mandatory)]$Pins, $Manifested, [string]$Source) {
+  $out = [Collections.Generic.List[string]]::new()
+  $tree = "backends\$($Pins.Backend)\"
+  $exe = "$tree$($Pins.Program)"
+  foreach ($rel in @($Manifested.Keys | Where-Object { $_.StartsWith($tree, [StringComparison]::OrdinalIgnoreCase) })) {
+    if (-not (Test-SamePath $rel $exe)) { $out.Add("${rel}: no es el programa de $($Pins.Backend); su arbol lleva un solo archivo") }
+  }
+  if (-not $Manifested.Contains($exe)) { $out.Add("${exe}: el manifiesto no lo fija"); return ,$out }
+  if ($Manifested[$exe] -ne $Pins.ProgramSha256) { $out.Add("${exe}: el manifiesto lo fija en $($Manifested[$exe]), el pin es $($Pins.ProgramSha256)"); return ,$out }
+  try { $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $Source $exe)))) }
+  catch { $out.Add("${exe}: no se pudo leer ($($_.Exception.Message))"); return ,$out }
+  if ($got -ne $Pins.ProgramSha256) { $out.Add("${exe}: tiene $got, el pin es $($Pins.ProgramSha256)") }
+  ,$out
+}
+
+# The bytes of a one-key backend's program, read ONCE from the folder named by its pin and checked against it; the
+# source is written from these bytes, never from a second read. The folder is the same per-hash layout as the broker's
+# own binaries, so a later build cannot replace a program a signature names: `<backend>\<pin>\<Program>` under
+# `broker-programs\` in the profile's work folder.
+function Read-BrokerApiKeyProgram(
+  [Parameter(Mandatory)]$Pins,
+  # The folder above the per-backend folders. Only the arms pass another, a scratch one, so no fixture writes here.
+  [string]$ProgramsRoot = [IO.Path]::Combine((Get-BrokerWorkRoot), 'broker-programs')
+) {
+  $bad = Get-BrokerApiKeyPinRefusals $Pins
+  if ($bad.Count) { throw "la entrada $($Pins.Backend) no se sostiene: $($bad -join '; ')" }
+  $path = [IO.Path]::Combine($ProgramsRoot, $Pins.Backend, $Pins.ProgramSha256, $Pins.Program)
+  if (-not [IO.File]::Exists($path)) { throw "$path no existe; el programa se copia a su carpeta por hash primero" }
+  $bytes = [IO.File]::ReadAllBytes($path)
+  $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+  if ($got -cne $Pins.ProgramSha256) { throw "$path hashea $got, no $($Pins.ProgramSha256)" }
+  ,$bytes
+}
+
+# The prefixes of the variables a program's runtime acts on before the program's own code runs. A
+# prefix, because the runtime adds variables under it. Every variable a Python or Node program's conf sets is checked
+# against its kind's list: `Env`, `ArmedEnv`, the clone's variable and each secret's variable.
+# - Node: `NODE_OPTIONS` loads code, `NODE_TLS_REJECT_UNAUTHORIZED=0` turns certificate checks off, and its OpenSSL reads
+#   `OPENSSL_CONF` and `SSL_CERT_*`.
+# - Python: `-I` ignores only `PYTHON*`, and the `ssl` module's OpenSSL reads the other two. Measured 2026-11-20 on the
+#   installed telegram backend's interpreter (OpenSSL 3.5.9), against a loopback server with a self-signed certificate:
+#   the handshake failed with no variable and passed with `SSL_CERT_FILE` or `SSL_CERT_DIR` naming it, each ADDED to the
+#   Windows store's CAs; `OPENSSL_CONF` cut the TLS 1.3 suites from three to the one its file named.
+$BrokerNodeRuntimePrefixes = @('NODE_', 'OPENSSL_', 'SSL_CERT_')
+$BrokerPythonRuntimePrefixes = @('OPENSSL_', 'SSL_CERT_')
+
+# The refusal of a variable named under one of $Prefixes, or nothing. $Field names where the variable came from.
+function Get-BrokerRuntimeVariableRefusals([string]$Field, [string]$Name, [string[]]$Prefixes, [string]$Kind) {
+  foreach ($rp in $Prefixes) {
+    if ($Name.ToUpperInvariant().StartsWith($rp, [StringComparison]::Ordinal)) { "${Field}: '$Name' es una variable del propio runtime ($rp*); el programa $Kind no la recibe por su entrada" }
+  }
+}
+
+# The PYTHON PROGRAM backends: each is a Python MCP server the broker stages from pinned inputs, entirely described by
+# one entry of the profile's `BrokerPythonPrograms` list. The generator never imports, dot-sources or evaluates any of
+# those inputs: they reach an install only as bytes staged under the signed source manifest. Each entry holds:
+# - `Backend`, its name, and `StorePrefix`, the prefix of every stored name its secrets carry.
+# - `Lock`: the pinned requirements lock `broker stage` installs from, with every wheel's hash in it. `Wheels`, when not
+#   null, is a folder of wheels offered at stage time for packages with no index wheel; the lock's hashes judge them.
+# - `Modules`: pinned files staged as the program's own modules, and `Files`: pinned files placed beside them. Each is
+#   `{ Path, Sha256, As }`, where `As` is the file's name at the root of the backend's tree.
+# - `Clone`: null, or a git repository the program imports from, taken at a pinned commit through `git archive`
+#   (`Repo`, `Commit`, the `Paths` that cross, the `Folder` it lands in, and the `Env` variable that receives that folder).
+# - `Module`, run as `python -I -m <Module>`, then `Args`; `Env` and `ArmedEnv`, fixed variables and the values an
+#   elevated `broker arm` window gives them; `MaxSessions`, null for the broker's default; `Secrets`, each variable the
+#   program reads mapped to the stored name that feeds it.
+# - `Comments`: the comment lines the conf prints before a field (`Clone`, `Env`, `ArmedEnv`, `MaxSessions`).
+# No variable the conf sets may fall under `$BrokerPythonRuntimePrefixes`, the ones the interpreter's OpenSSL reads.
+# Every value is a pin: the conf is generated whole from the entry and judged by equality with those bytes, so a value
+# that was a rule in code (a read-only mode, a single session) is a value in the profile, and the profile is signed by
+# digest. A change to one of them is a profile change.
+$BrokerPythonPrograms = @(Get-BrokerProfileValue 'BrokerPythonPrograms')
+$BrokerPythonProgramNames = @($BrokerPythonPrograms | ForEach-Object { $_.Backend })
+$BrokerPythonProgramFields = @('Backend', 'StorePrefix', 'Lock', 'Wheels', 'Modules', 'Files', 'Clone', 'Module', 'Args', 'Env', 'ArmedEnv', 'MaxSessions', 'Secrets', 'Comments')
+
+# The entry of one Python program backend of the profile, by its name. Throws when the profile has no such backend.
+function Get-BrokerPythonProgramTable([string]$Backend) {
+  $t = @($BrokerPythonPrograms | Where-Object { $_.Backend -ceq $Backend })
+  if ($t.Count -ne 1) { throw "el perfil no tiene un programa Python '$Backend' (tiene: $($BrokerPythonProgramNames -join ', '))" }
+  $t[0]
+}
+
+# The refusals of a `{ Path, Sha256 }` pin (with `As` when $WithAs). None means it holds.
+function Get-BrokerFilePinRefusals($Pin, [string]$Where, [switch]$WithAs) {
+  $out = [Collections.Generic.List[string]]::new()
+  if ($Pin -isnot [Collections.IDictionary]) { $out.Add("${Where}: no es { Path, Sha256$(if ($WithAs) { ', As' }) }"); return ,$out }
+  $want = @('Path', 'Sha256') + @(if ($WithAs) { 'As' })
+  foreach ($k in $Pin.Keys) { if ($want -cnotcontains $k) { $out.Add("${Where}: el campo '$k' no va") } }
+  if ("$($Pin['Path'])" -eq '' -or [IO.Path]::IsPathRooted("$($Pin['Path'])")) { $out.Add("${Where}: Path debe ser una ruta relativa a la carpeta del perfil") }
+  if ("$($Pin['Sha256'])" -cnotmatch '^[0-9A-F]{64}\z') { $out.Add("${Where}: Sha256 no es un SHA-256 en mayusculas") }
+  if ($WithAs -and "$($Pin['As'])" -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z') { $out.Add("${Where}: As '$($Pin['As'])' no es un nombre de archivo") }
+  ,$out
+}
+
+# The refusals of one entry. None means the entry holds. Same refusals as the one-key template, plus the inputs' pins.
+function Get-BrokerPythonProgramPinRefusals([Parameter(Mandatory)]$Pins) {
+  $out = [Collections.Generic.List[string]]::new()
+  $missing = @($BrokerPythonProgramFields | Where-Object { -not $Pins.Contains($_) })
+  if ($missing.Count) { $out.Add("a la entrada le faltan los campos $($missing -join ', ')"); return ,$out }
+  foreach ($k in $Pins.Keys) { if ($BrokerPythonProgramFields -cnotcontains $k) { $out.Add("el campo '$k' no va en un programa Python") } }
+  $b = $Pins.Backend
+  if ($b -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z') { $out.Add("el backend '$b' no es un nombre de backend") }
+  $taken = @($BrokerProbeBackend, $BrokerProgramBackend, $BrokerParamsBackend) +
+    @(if ($BrokerAmbits) { $BrokerAmbits.Keys }) + $BrokerSshAgentBackends + $BrokerApiKeyBackendNames + $BrokerNodeProgramNames
+  if ($taken -ccontains $b) { $out.Add("el backend '$b' ya es el nombre de otro backend de la fuente") }
+  if (@($BrokerPythonPrograms | Where-Object { $_.Backend -ceq $b }).Count -gt 1) { $out.Add("el perfil tiene mas de un programa Python llamado '$b'") }
+  if ($Pins.StorePrefix -cnotmatch '^[A-Z][A-Z0-9_]*_\z') { $out.Add("el prefijo '$($Pins.StorePrefix)' no es un prefijo de nombre guardado") }
+  else {
+    $mine = $Pins.StorePrefix.ToUpperInvariant()
+    foreach ($o in (Get-BrokerOtherStorePrefixes $b)) {
+      $other = "$o".ToUpperInvariant()
+      if ($mine.StartsWith($other, [StringComparison]::Ordinal) -or $other.StartsWith($mine, [StringComparison]::Ordinal)) { $out.Add("el prefijo '$($Pins.StorePrefix)' se pisa con '$o', de otro backend") }
+    }
+  }
+  foreach ($r in (Get-BrokerFilePinRefusals $Pins.Lock 'Lock')) { $out.Add($r) }
+  if ($null -ne $Pins.Wheels -and ("$($Pins.Wheels)" -eq '' -or [IO.Path]::IsPathRooted("$($Pins.Wheels)"))) { $out.Add('Wheels debe ser null o una carpeta relativa a la carpeta del perfil') }
+  $names = [Collections.Generic.List[string]]::new()
+  foreach ($list in 'Modules', 'Files') {
+    $items = @($Pins[$list])
+    if ($list -ceq 'Modules' -and $items.Count -eq 0) { $out.Add('Modules no puede estar vacio: el programa necesita su modulo') }
+    for ($i = 0; $i -lt $items.Count; $i++) {
+      foreach ($r in (Get-BrokerFilePinRefusals $items[$i] "$list[$i]" -WithAs)) { $out.Add($r) }
+      if ($items[$i] -is [Collections.IDictionary]) { $names.Add("$($items[$i]['As'])".ToLowerInvariant()) }
+    }
+  }
+  if (@($names | Sort-Object -Unique).Count -ne $names.Count) { $out.Add('dos archivos de Modules o Files caen en el mismo nombre') }
+  if ($Pins.Module -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\z') { $out.Add("Module '$($Pins.Module)' no es un nombre de modulo de Python") }
+  foreach ($a in @($Pins.Args)) { if ($a -isnot [string] -or $a -match '[\r\n]') { $out.Add('un argumento no es texto de una linea') } }
+  $secretVars = @(if ($Pins.Secrets -is [Collections.IDictionary]) { $Pins.Secrets.Keys })
+  $cloneEnv = $null
+  if ($null -ne $Pins.Clone) {
+    $c = $Pins.Clone
+    if ($c -isnot [Collections.IDictionary]) { $out.Add('Clone no es null ni { Repo, Commit, Paths, Folder, Env }') }
+    else {
+      foreach ($k in $c.Keys) { if (@('Repo', 'Commit', 'Paths', 'Folder', 'Env') -cnotcontains $k) { $out.Add("Clone: el campo '$k' no va") } }
+      if ("$($c['Repo'])" -eq '' -or [IO.Path]::IsPathRooted("$($c['Repo'])")) { $out.Add('Clone: Repo debe ser una ruta relativa a la carpeta del perfil') }
+      if ("$($c['Commit'])" -cnotmatch '^[0-9a-f]{40}\z') { $out.Add("Clone: Commit '$($c['Commit'])' no es un commit completo") }
+      $paths = @($c['Paths'])
+      if ($paths.Count -eq 0 -or @($paths | Where-Object { "$_" -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_./-]{0,127}\z' -or "$_" -like '*..*' }).Count) { $out.Add('Clone: Paths debe nombrar rutas del repo, sin ..') }
+      if ("$($c['Folder'])" -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z') { $out.Add("Clone: Folder '$($c['Folder'])' no es un nombre de carpeta") }
+      if (@($names) -contains "$($c['Folder'])".ToLowerInvariant()) { $out.Add('Clone: Folder cae en el nombre de un archivo de Modules o Files') }
+      $cloneEnv = "$($c['Env'])"
+      if ($cloneEnv -cnotmatch '^[A-Z_][A-Z0-9_]{0,127}\z') { $out.Add("Clone: Env '$cloneEnv' no es un nombre de variable") }
+      foreach ($r in (Get-BrokerRuntimeVariableRefusals 'Clone' $cloneEnv $BrokerPythonRuntimePrefixes 'Python')) { $out.Add($r) }
+    }
+  }
+  foreach ($field in 'Env', 'ArmedEnv') {
+    $map = $Pins[$field]
+    if ($map -isnot [Collections.IDictionary]) { $out.Add("$field no es un mapa de variables"); continue }
+    foreach ($k in $map.Keys) {
+      if ($k -cnotmatch '^[A-Z_][A-Z0-9_]{0,127}\z') { $out.Add("${field}: '$k' no es un nombre de variable") }
+      if ("$($map[$k])" -match '[\r\n]') { $out.Add("${field}: '$k' tiene un salto de linea") }
+      if ($secretVars -ccontains $k) { $out.Add("${field}: '$k' es la variable de un secreto; un secreto entra solo por su nombre guardado") }
+      if ($k -ceq $cloneEnv) { $out.Add("${field}: '$k' es la variable del clone, que el generador fija") }
+      foreach ($r in (Get-BrokerRuntimeVariableRefusals $field $k $BrokerPythonRuntimePrefixes 'Python')) { $out.Add($r) }
+    }
+  }
+  # Arming changes a variable the program already has; a variable only an armed window sets would be a new behaviour.
+  if ($Pins.ArmedEnv -is [Collections.IDictionary] -and $Pins.Env -is [Collections.IDictionary]) {
+    foreach ($k in $Pins.ArmedEnv.Keys) { if (-not $Pins.Env.Contains($k)) { $out.Add("ArmedEnv: '$k' no esta en Env; armar cambia una variable que el programa ya tiene") } }
+  }
+  if ($null -ne $Pins.MaxSessions -and ($Pins.MaxSessions -isnot [long] -and $Pins.MaxSessions -isnot [int] -or $Pins.MaxSessions -lt 1 -or $Pins.MaxSessions -gt 64)) { $out.Add("MaxSessions '$($Pins.MaxSessions)' no es null ni un entero de 1 a 64") }
+  if ($Pins.Secrets -isnot [Collections.IDictionary] -or $Pins.Secrets.Count -eq 0) { $out.Add('Secrets no es un mapa con al menos un secreto') }
+  else {
+    foreach ($k in $Pins.Secrets.Keys) {
+      $s = "$($Pins.Secrets[$k])"
+      if ($k -cnotmatch '^[A-Z_][A-Z0-9_]{0,127}\z') { $out.Add("Secrets: '$k' no es un nombre de variable") }
+      foreach ($r in (Get-BrokerRuntimeVariableRefusals 'Secrets' $k $BrokerPythonRuntimePrefixes 'Python')) { $out.Add($r) }
+      if ($s -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add("Secrets: el nombre guardado '$s' no es uno que el broker acepte") }
+      elseif ($Pins.StorePrefix -is [string] -and -not $s.StartsWith($Pins.StorePrefix, [StringComparison]::Ordinal)) { $out.Add("Secrets: el nombre guardado '$s' no lleva el prefijo $($Pins.StorePrefix)") }
+    }
+  }
+  if ($Pins.Comments -isnot [Collections.IDictionary]) { $out.Add('Comments no es un mapa') }
+  else {
+    foreach ($k in $Pins.Comments.Keys) {
+      if (@('Clone', 'Env', 'ArmedEnv', 'MaxSessions') -cnotcontains $k) { $out.Add("Comments: '$k' no es un campo que lleve comentario") }
+      foreach ($l in @($Pins.Comments[$k])) { if ($l -isnot [string] -or $l -match '[\r\n]') { $out.Add("Comments: una linea de '$k' no es texto de una linea") } }
+    }
+  }
+  ,$out
+}
+
+# The git arguments that every call into a clone the profile names starts with. The clone's config belongs to that
+# repository, and a config can name programs for git to run (`core.fsmonitor`, hooks). Measured 2026-11-20 on git
+# 2.54.0: `rev-parse` and `archive` start neither, while `status` starts both. The flags hold for any call added later.
+function Get-BrokerCloneGitArgs([Parameter(Mandatory)][string]$RepoDir) {
+  @('-c', 'core.hooksPath=NUL', '-c', 'core.fsmonitor=false', '-C', $RepoDir)
+}
+
+function Get-BrokerPythonProgramCloneDir([Parameter(Mandatory)]$Pins, $Roots) {
+  [IO.Path]::Combine($Roots.Install, 'backends', $Pins.Backend, $Pins.Clone.Folder)
+}
+
+function New-BrokerPythonProgramConf([Parameter(Mandatory)]$Pins, $Roots) {
+  $bad = Get-BrokerPythonProgramPinRefusals $Pins
+  if ($bad.Count) { throw "la entrada $($Pins.Backend) no se sostiene: $($bad -join '; ')" }
+  $note = { param($f) foreach ($l in @($Pins.Comments[$f] | Where-Object { $null -ne $_ })) { "# $l" } }
+  $lines = @(
+    "# $($Pins.Backend) - generated by the install source from its profile entry; change the entry, never this file."
+    "program = $([IO.Path]::Combine($Roots.Install, 'backends', $Pins.Backend, 'python.exe'))"
+    'arg = -I'
+    'arg = -m'
+    "arg = $($Pins.Module)"
+  )
+  foreach ($a in @($Pins.Args)) { $lines += "arg = $a" }
+  if ($null -ne $Pins.Clone) { $lines += & $note 'Clone'; $lines += "env = $($Pins.Clone.Env)=$(Get-BrokerPythonProgramCloneDir $Pins $Roots)" }
+  if ($Pins.Env.Count) { $lines += & $note 'Env' }
+  foreach ($k in $Pins.Env.Keys) { $lines += "env = $k=$($Pins.Env[$k])" }
+  if ($Pins.ArmedEnv.Count) { $lines += & $note 'ArmedEnv' }
+  foreach ($k in $Pins.ArmedEnv.Keys) { $lines += "armed-env = $k=$($Pins.ArmedEnv[$k])" }
+  if ($null -ne $Pins.MaxSessions) { $lines += & $note 'MaxSessions'; $lines += "max-sessions = $($Pins.MaxSessions)" }
+  foreach ($k in $Pins.Secrets.Keys) { $lines += "secret = $k from $($Pins.Secrets[$k])" }
+  ($lines + '') -join "`n"
+}
+
+# Judges a Python program backend's `.conf` against its entry: it must be exactly the generated one. Returns the refusals.
+function Get-BrokerPythonProgramConfRefusals([string]$Rel, [string]$Text, [Parameter(Mandatory)]$Pins, $Roots) {
+  $out = [Collections.Generic.List[string]]::new()
+  try { $want = New-BrokerPythonProgramConf $Pins $Roots } catch { $out.Add("${Rel}: $($_.Exception.Message)"); return ,$out }
+  if ($Text -cne $want) {
+    $got = @($Text -split "`n"); $exp = @($want -split "`n")
+    $i = 0; while ($i -lt [Math]::Min($got.Count, $exp.Count) -and $got[$i] -ceq $exp[$i]) { $i++ }
+    $out.Add("${Rel}: difiere del generado, desde la linea $($i + 1); se espera '$(if ($i -lt $exp.Count) { $exp[$i] })'")
+  }
+  ,$out
+}
+
+# Every pinned input of an entry, each read ONCE and checked against its pin: `Lock` and the bytes of each `Modules` and
+# `Files` item by its `As` name. The source is written from these bytes and never from a second read by path, so a file
+# changed after the check is never the one staged. Throws on a refused entry, a missing file or a digest mismatch.
+function Read-BrokerPythonProgramInputs([Parameter(Mandatory)]$Pins) {
+  $bad = Get-BrokerPythonProgramPinRefusals $Pins
+  if ($bad.Count) { throw "la entrada $($Pins.Backend) no se sostiene: $($bad -join '; ')" }
+  $inputs = [ordered]@{ Lock = (Read-BrokerProfileFile $Pins.Lock); Modules = [ordered]@{}; Files = [ordered]@{} }
+  foreach ($m in @($Pins.Modules)) { $inputs.Modules[$m.As] = Read-BrokerProfileFile $m }
+  foreach ($f in @($Pins.Files)) { $inputs.Files[$f.As] = Read-BrokerProfileFile $f }
+  $inputs
+}
+
+# Writes the inputs read by Read-BrokerPythonProgramInputs into $Work (a folder that must not exist): the lock as
+# `lock.txt` and each module under `modules\`, the shape `broker stage` takes. Returns the two paths.
+function Write-BrokerPythonProgramInputs([Parameter(Mandatory)]$Inputs, [string]$Work) {
+  if (Test-Path -LiteralPath $Work) { throw "$Work ya existe" }
+  $modules = Join-Path $Work 'modules'
+  [void][IO.Directory]::CreateDirectory($modules)
+  $lock = Join-Path $Work 'lock.txt'
+  [IO.File]::WriteAllBytes($lock, [byte[]]$Inputs.Lock)
+  foreach ($name in $Inputs.Modules.Keys) { [IO.File]::WriteAllBytes((Join-Path $modules $name), [byte[]]$Inputs.Modules[$name]) }
+  [pscustomobject]@{ Lock = $lock; Modules = $modules }
+}
+
+# Judges a Python program backend's tree in the manifest: each `Modules` and `Files` item at its pin in the manifest AND
+# on disk, and the clone folder present when the entry has one. Returns the refusals.
+function Get-BrokerPythonProgramTreeRefusals([Parameter(Mandatory)]$Pins, $Manifested, [string[]]$Paths, [string]$Source) {
+  $out = [Collections.Generic.List[string]]::new()
+  $tree = "backends\$($Pins.Backend)\"
+  foreach ($p in @($Pins.Modules) + @($Pins.Files)) {
+    $rel = "$tree$($p.As)"
+    if (-not $Manifested.ContainsKey($rel)) { $out.Add("${rel}: el manifiesto no lo fija"); continue }
+    if ($Manifested[$rel] -ne $p.Sha256) { $out.Add("${rel}: el manifiesto lo fija en $($Manifested[$rel]), el pin es $($p.Sha256)"); continue }
+    try { $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $Source $rel)))) }
+    catch { $out.Add("${rel}: no se pudo leer ($($_.Exception.Message))"); continue }
+    if ($got -ne $p.Sha256) { $out.Add("${rel}: tiene $got, el pin es $($p.Sha256)") }
+  }
+  if ($null -ne $Pins.Clone) {
+    $clone = "$tree$($Pins.Clone.Folder)\"
+    if (-not @($Paths | Where-Object { $_.StartsWith($clone, [StringComparison]::OrdinalIgnoreCase) }).Count) { $out.Add("${clone}: el clone no esta en el manifiesto") }
+  }
+  ,$out
+}
+
+# The NODE PROGRAM backends: each is a Node MCP server the broker runs from a tree built WITHOUT npm, entirely described
+# by one entry of the profile's `BrokerNodePrograms` list. Like the Python programs, nothing named here runs inside the
+# generator: the tree is unpacked from pinned bytes (`NpmClosure.ps1`). Each entry holds:
+# - `Backend`, its name, and `StorePrefix`, the prefix of every stored name its secrets carry.
+# - `Node`: the official Node zip by name and SHA-256, and the `node.exe` and license entries inside it, the exe pinned.
+# - `Lock` and `PackageJson`: the admitted npm lock and its package file, pinned like any profile file.
+# - `Inputs`: the folder, relative to the profile, holding `node\<zip>` and `tarballs\`, which every tarball's sha512
+#   in the lock judges.
+# - `AppFolder` and `Entry`: where the app lands in the tree and the script Node runs.
+# - `Env`, fixed variables; `Secrets`, each variable the program reads mapped to its stored name; `Comments`, the comment
+#   lines the conf prints before `Env`.
+# The conf is generated whole from the entry and judged by equality; the tree is judged by rebuilding it from the pins.
+# What keeps a Node program inside what its pins say once it runs under the service:
+# - Node walks every parent `node_modules` for a module it does not find, up to `C:\node_modules`.
+#   That folder is created protected by its own elevated step, and its owner and DACL are read before enabling.
+# - The broker clears the environment (`broker.rs` `built_environment`) and builds it from `config::BUILT_ENV` plus the
+#   conf's own `env` and `secret` lines. Those come from the entry's `Env` and `Secrets`, so the kind refuses there every
+#   variable under the runtime's own prefixes, `$BrokerNodeRuntimePrefixes`: nobody reviews another
+#   person's profile, so the refusal is the control.
+# - A server that reads `.env` from its working directory reads the service account's profile, where the broker starts
+#   every backend and which no agent writes.
+# - A server that writes a log beside its package finds the install tree unwritable. A `logs` folder in a source
+#   refuses, because no pin makes it, so no file a server would append to is ever installed.
+$BrokerNodePrograms = @(Get-BrokerProfileValue 'BrokerNodePrograms')
+$BrokerNodeProgramNames = @($BrokerNodePrograms | ForEach-Object { $_.Backend })
+$BrokerNodeProgramFields = @('Backend', 'StorePrefix', 'Node', 'Lock', 'PackageJson', 'Inputs', 'AppFolder', 'Entry', 'Env', 'Secrets', 'Comments')
+
+# The entry of one Node program backend of the profile, by its name. Throws when the profile has no such backend.
+function Get-BrokerNodeProgramTable([string]$Backend) {
+  $t = @($BrokerNodePrograms | Where-Object { $_.Backend -ceq $Backend })
+  if ($t.Count -ne 1) { throw "el perfil no tiene un programa Node '$Backend' (tiene: $($BrokerNodeProgramNames -join ', '))" }
+  $t[0]
+}
+
+# The refusals of one entry. None means the entry holds.
+function Get-BrokerNodeProgramPinRefusals([Parameter(Mandatory)]$Pins) {
+  $out = [Collections.Generic.List[string]]::new()
+  $missing = @($BrokerNodeProgramFields | Where-Object { -not $Pins.Contains($_) })
+  if ($missing.Count) { $out.Add("a la entrada le faltan los campos $($missing -join ', ')"); return ,$out }
+  foreach ($k in $Pins.Keys) { if ($BrokerNodeProgramFields -cnotcontains $k) { $out.Add("el campo '$k' no va en un programa Node") } }
+  $b = $Pins.Backend
+  if ($b -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z') { $out.Add("el backend '$b' no es un nombre de backend") }
+  $taken = @($BrokerProbeBackend, $BrokerProgramBackend, $BrokerParamsBackend) +
+    @(if ($BrokerAmbits) { $BrokerAmbits.Keys }) + $BrokerSshAgentBackends + $BrokerApiKeyBackendNames + $BrokerPythonProgramNames
+  if ($taken -ccontains $b) { $out.Add("el backend '$b' ya es el nombre de otro backend de la fuente") }
+  if (@($BrokerNodePrograms | Where-Object { $_.Backend -ceq $b }).Count -gt 1) { $out.Add("el perfil tiene mas de un programa Node llamado '$b'") }
+  if ($Pins.StorePrefix -cnotmatch '^[A-Z][A-Z0-9_]*_\z') { $out.Add("el prefijo '$($Pins.StorePrefix)' no es un prefijo de nombre guardado") }
+  else {
+    $mine = $Pins.StorePrefix.ToUpperInvariant()
+    foreach ($o in (Get-BrokerOtherStorePrefixes $b)) {
+      $other = "$o".ToUpperInvariant()
+      if ($mine.StartsWith($other, [StringComparison]::Ordinal) -or $other.StartsWith($mine, [StringComparison]::Ordinal)) { $out.Add("el prefijo '$($Pins.StorePrefix)' se pisa con '$o', de otro backend") }
+    }
+  }
+  $n = $Pins.Node
+  if ($n -isnot [Collections.IDictionary]) { $out.Add('Node no es { ZipName, ZipSha256, ExeEntry, ExeSha256, LicenseEntry }') }
+  else {
+    foreach ($k in $n.Keys) { if (@('ZipName', 'ZipSha256', 'ExeEntry', 'ExeSha256', 'LicenseEntry') -cnotcontains $k) { $out.Add("Node: el campo '$k' no va") } }
+    if ("$($n['ZipName'])" -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.zip\z') { $out.Add("Node: ZipName '$($n['ZipName'])' no es un nombre de zip") }
+    foreach ($k in 'ZipSha256', 'ExeSha256') { if ("$($n[$k])" -cnotmatch '^[0-9A-F]{64}\z') { $out.Add("Node: $k no es un SHA-256 en mayusculas") } }
+    foreach ($k in 'ExeEntry', 'LicenseEntry') { if ("$($n[$k])" -cnotmatch '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\z' -or "$($n[$k])" -like '*..*') { $out.Add("Node: $k no es una entrada del zip") } }
+  }
+  foreach ($r in (Get-BrokerFilePinRefusals $Pins.Lock 'Lock')) { $out.Add($r) }
+  foreach ($r in (Get-BrokerFilePinRefusals $Pins.PackageJson 'PackageJson')) { $out.Add($r) }
+  if ("$($Pins.Inputs)" -eq '' -or [IO.Path]::IsPathRooted("$($Pins.Inputs)")) { $out.Add('Inputs debe ser una carpeta relativa a la carpeta del perfil') }
+  if ("$($Pins.AppFolder)" -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z') { $out.Add("AppFolder '$($Pins.AppFolder)' no es un nombre de carpeta") }
+  if ("$($Pins.Entry)" -cnotmatch '^[A-Za-z0-9@_][A-Za-z0-9@_.\\-]{0,255}\z' -or "$($Pins.Entry)" -like '*..*') { $out.Add("Entry '$($Pins.Entry)' no es una ruta dentro de la app") }
+  $secretVars = @(if ($Pins.Secrets -is [Collections.IDictionary]) { $Pins.Secrets.Keys })
+  if ($Pins.Env -isnot [Collections.IDictionary]) { $out.Add('Env no es un mapa de variables') }
+  else {
+    foreach ($k in $Pins.Env.Keys) {
+      if ($k -cnotmatch '^[A-Z_][A-Z0-9_]{0,127}\z') { $out.Add("Env: '$k' no es un nombre de variable") }
+      if ("$($Pins.Env[$k])" -match '[\r\n]') { $out.Add("Env: '$k' tiene un salto de linea") }
+      if ($secretVars -ccontains $k) { $out.Add("Env: '$k' es la variable de un secreto; un secreto entra solo por su nombre guardado") }
+      foreach ($r in (Get-BrokerRuntimeVariableRefusals 'Env' $k $BrokerNodeRuntimePrefixes 'Node')) { $out.Add($r) }
+    }
+  }
+  if ($Pins.Secrets -isnot [Collections.IDictionary] -or $Pins.Secrets.Count -eq 0) { $out.Add('Secrets no es un mapa con al menos un secreto') }
+  else {
+    foreach ($k in $Pins.Secrets.Keys) {
+      $s = "$($Pins.Secrets[$k])"
+      if ($k -cnotmatch '^[A-Z_][A-Z0-9_]{0,127}\z') { $out.Add("Secrets: '$k' no es un nombre de variable") }
+      foreach ($r in (Get-BrokerRuntimeVariableRefusals 'Secrets' $k $BrokerNodeRuntimePrefixes 'Node')) { $out.Add($r) }
+      if ($s -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add("Secrets: el nombre guardado '$s' no es uno que el broker acepte") }
+      elseif ($Pins.StorePrefix -is [string] -and -not $s.StartsWith($Pins.StorePrefix, [StringComparison]::Ordinal)) { $out.Add("Secrets: el nombre guardado '$s' no lleva el prefijo $($Pins.StorePrefix)") }
+    }
+  }
+  if ($Pins.Comments -isnot [Collections.IDictionary]) { $out.Add('Comments no es un mapa') }
+  else {
+    foreach ($k in $Pins.Comments.Keys) {
+      if ($k -cne 'Env') { $out.Add("Comments: '$k' no es un campo que lleve comentario") }
+      foreach ($l in @($Pins.Comments[$k])) { if ($l -isnot [string] -or $l -match '[\r\n]') { $out.Add("Comments: una linea de '$k' no es texto de una linea") } }
+    }
+  }
+  ,$out
+}
+
+function New-BrokerNodeProgramConf([Parameter(Mandatory)]$Pins, $Roots) {
+  $bad = Get-BrokerNodeProgramPinRefusals $Pins
+  if ($bad.Count) { throw "la entrada $($Pins.Backend) no se sostiene: $($bad -join '; ')" }
+  $tree = [IO.Path]::Combine($Roots.Install, 'backends', $Pins.Backend)
+  $lines = @(
+    "# $($Pins.Backend) - generated by the install source from its profile entry; change the entry, never this file."
+    "program = $([IO.Path]::Combine($tree, 'node.exe'))"
+    "arg = $([IO.Path]::Combine($tree, $Pins.AppFolder, $Pins.Entry))"
+  )
+  if ($Pins.Env.Count) { foreach ($l in @($Pins.Comments['Env'] | Where-Object { $null -ne $_ })) { $lines += "# $l" } }
+  foreach ($k in $Pins.Env.Keys) { $lines += "env = $k=$($Pins.Env[$k])" }
+  # A variable read under its own stored name takes the broker's short form.
+  foreach ($k in $Pins.Secrets.Keys) { $lines += $(if ($Pins.Secrets[$k] -ceq $k) { "secret = $k" } else { "secret = $k from $($Pins.Secrets[$k])" }) }
+  ($lines + '') -join "`n"
+}
+
+# Judges a Node program backend's `.conf` against its entry: it must be exactly the generated one. Returns the refusals.
+function Get-BrokerNodeProgramConfRefusals([string]$Rel, [string]$Text, [Parameter(Mandatory)]$Pins, $Roots) {
+  $out = [Collections.Generic.List[string]]::new()
+  try { $want = New-BrokerNodeProgramConf $Pins $Roots } catch { $out.Add("${Rel}: $($_.Exception.Message)"); return ,$out }
+  if ($Text -cne $want) {
+    $got = @($Text -split "`n"); $exp = @($want -split "`n")
+    $i = 0; while ($i -lt [Math]::Min($got.Count, $exp.Count) -and $got[$i] -ceq $exp[$i]) { $i++ }
+    $out.Add("${Rel}: difiere del generado, desde la linea $($i + 1); se espera '$(if ($i -lt $exp.Count) { $exp[$i] })'")
+  }
+  ,$out
+}
+
+# Writes a Node program's tree under $Tree (a folder that must not exist): `node.exe` and Node's license from the pinned
+# zip, and the app closure from the pinned lock and the tarballs in the entry's inputs folder. Every pinned input is read
+# once and the tree is written from those bytes. Returns the number of packages.
+function New-BrokerNodeProgramTree([Parameter(Mandatory)]$Pins, [string]$Tree) {
+  $bad = Get-BrokerNodeProgramPinRefusals $Pins
+  if ($bad.Count) { throw "la entrada $($Pins.Backend) no se sostiene: $($bad -join '; ')" }
+  if (Test-Path -LiteralPath $Tree) { throw "$Tree ya existe" }
+  $inputs = Resolve-BrokerProfileFile $Pins.Inputs
+  $zip = Read-PinnedBytes ([IO.Path]::Combine($inputs, 'node', $Pins.Node.ZipName)) $Pins.Node.ZipSha256
+  $exe = Get-BrokerNodeZipEntry $zip $Pins.Node.ExeEntry
+  $exeGot = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($exe))
+  if ($exeGot -ne $Pins.Node.ExeSha256) { throw "node.exe del zip tiene SHA-256 $exeGot, el pin es $($Pins.Node.ExeSha256)" }
+  $license = Get-BrokerNodeZipEntry $zip $Pins.Node.LicenseEntry
+  $lock = Read-BrokerProfileFile $Pins.Lock
+  $pkg = Read-BrokerProfileFile $Pins.PackageJson
+  [void][IO.Directory]::CreateDirectory($Tree)
+  [IO.File]::WriteAllBytes((Join-Path $Tree 'node.exe'), $exe)
+  [IO.File]::WriteAllBytes((Join-Path $Tree 'node-LICENSE'), $license)
+  New-NpmClosure (Join-Path $Tree $Pins.AppFolder) $pkg $lock ([IO.Path]::Combine($inputs, 'tarballs'))
+}
+
+# Judges the tree a manifest pins for a Node program against the tree its pins make: New-BrokerNodeProgramTree rebuilds
+# it into a scratch folder, and the manifest must name exactly those files at exactly their digests, and nothing else
+# (no `logs`, no `.bin`). Returns the refusals.
+function Get-BrokerNodeProgramTreeRefusals([Parameter(Mandatory)]$Pins, [hashtable]$Manifested) {
+  $out = [Collections.Generic.List[string]]::new()
+  $prefix = "backends\$($Pins.Backend)\"
+  $scratch = [IO.Path]::Combine([IO.Path]::GetTempPath(), "broker-node-check-$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 8))")
+  try {
+    try { [void](New-BrokerNodeProgramTree $Pins $scratch) } catch { $out.Add("no se pudo rehacer el arbol de $($Pins.Backend) desde los pines: $($_.Exception.Message)"); return ,$out }
+    $want = @{}
+    foreach ($f in (Get-ChildItem -LiteralPath $scratch -Recurse -Force -File)) {
+      $rel = $prefix + $f.FullName.Substring($scratch.Length + 1)
+      $want[$rel.ToLowerInvariant()] = @($rel, [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($f.FullName))))
+    }
+    $have = @{}
+    foreach ($rel in $Manifested.Keys) { if ($rel.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $have[$rel.ToLowerInvariant()] = @($rel, $Manifested[$rel]) } }
+    foreach ($k in $have.Keys) {
+      if (-not $want.ContainsKey($k)) { $out.Add("$($have[$k][0]): no lo hace ningun pin (ni el zip de Node ni un tarball del lock)") }
+      elseif ($have[$k][1] -ne $want[$k][1]) { $out.Add("$($have[$k][0]): el manifiesto lo fija en $($have[$k][1]), los pines lo hacen $($want[$k][1])") }
+    }
+    foreach ($k in $want.Keys) { if (-not $have.ContainsKey($k)) { $out.Add("$($want[$k][0]): lo hacen los pines y el manifiesto no lo fija") } }
+  } finally {
+    if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+  }
+  ,$out
+}
+
+# Reads a file once and checks it against its pin; returns the bytes. Throws on a mismatch.
+function Read-PinnedBytes([string]$File, [string]$Pin) {
+  $bytes = [IO.File]::ReadAllBytes($File)
+  $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+  if ($got -ne $Pin) { throw "$File tiene SHA-256 $got, el pin es $Pin; un pin se cambia a mano tras leer el cambio" }
+  ,$bytes
+}
+
+# One entry of the pinned Node zip, from the zip's own bytes (checked against their pin by the caller).
+function Get-BrokerNodeZipEntry([byte[]]$Zip, [string]$Entry) {
+  $ms = [IO.MemoryStream]::new($Zip)
+  $z = [IO.Compression.ZipArchive]::new($ms, [IO.Compression.ZipArchiveMode]::Read)
+  try {
+    $e = $z.GetEntry($Entry)
+    if ($null -eq $e) { throw "el zip de Node no trae $Entry" }
+    $s = $e.Open(); $buf = [IO.MemoryStream]::new()
+    try { $s.CopyTo($buf) } finally { $s.Dispose() }
+    ,$buf.ToArray()
+  } finally { $z.Dispose(); $ms.Dispose() }
+}
+
+function ConvertFrom-StrictUtf8([byte[]]$Bytes, [string]$Name) {
+  if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+    throw "${Name}: empieza con BOM; el broker leeria la marca como parte de la primera clave"
+  }
+  try { (New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes) } catch { throw "${Name}: no es UTF-8" }
+}
+
+# The broker's line grammar (`config.rs` `lines`): trimmed, empty and `#` lines skipped, split on the FIRST `=`.
+function Get-BrokerConfPairs([string]$Text) {
+  $n = 0
+  foreach ($raw in ($Text -split "`r?`n")) {
+    $n++
+    $line = $raw.Trim()
+    if ($line -eq '' -or $line.StartsWith('#')) { continue }
+    $i = $line.IndexOf('=')
+    if ($i -le 0 -or $line.Substring(0, $i).Trim() -eq '') { [pscustomobject]@{ Line = $n; Key = $null; Value = $line }; continue }
+    [pscustomobject]@{ Line = $n; Key = $line.Substring(0, $i).Trim(); Value = $line.Substring($i + 1).Trim() }
+  }
+}
+
+function Test-SamePath([string]$A, [string]$B) { [string]::Equals($A, $B, [StringComparison]::OrdinalIgnoreCase) }
+
+# Judges the manifest-pinned files of a source: $Files maps 'backends\<name>.conf' / '.json' to their bytes, and
+# $ManifestPaths is every path the manifest names (the program trees are judged by name only).
+# Returns the refusals; none means the source holds the ambit wall.
+#
+# $Copied names the files that Test-BrokerInstallSource has ALREADY found byte-equal to the installed tree.
+# Their content is not judged again here: they were judged by the library of their own day when they were
+# installed, and today's library describes what a NEW generation must look like, not what serves. Their presence still
+# counts for every structural rule below. Pass nothing and every file is judged against the library.
+function Get-BrokerAmbitRefusals([hashtable]$Files, $Roots, [string[]]$ManifestPaths = @(), [string[]]$Copied = @()) {
+  $out = [Collections.Generic.List[string]]::new()
+  $copy = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($c in $Copied) { [void]$copy.Add($c) }
+  $confs = @{}; $jsons = @{}
+  foreach ($rel in $Files.Keys) {
+    if ($rel -match '^backends\\([^\\]+)\.conf$') { $confs[$Matches[1]] = $rel }
+    elseif ($rel -match '^backends\\([^\\]+)\.json$') { $jsons[$Matches[1]] = $rel }
+  }
+  # `config::load`'s rule, which the install's manifest check lacks: every folder and .json under backends\ has its .conf.
+  $companions = @($jsons.Keys) + @($ManifestPaths | ForEach-Object { if ($_ -match '^backends\\([^\\]+)\\') { $Matches[1] } }) | Sort-Object -Unique
+  foreach ($c in $companions) { if (-not $confs.ContainsKey($c)) { $out.Add("backends\${c}: no tiene backends\$c.conf; el broker lo rechaza al cargar la configuracion") } }
+  foreach ($b in $confs.Keys) {
+    if ($b -ceq $BrokerProbeBackend -or $BrokerSshAgentBackends -ccontains $b -or $BrokerApiKeyBackendNames -ccontains $b -or $BrokerPythonProgramNames -ccontains $b -or $BrokerNodeProgramNames -ccontains $b) { continue }
+    if (-not $BrokerAmbits.Contains($b)) { $out.Add("backends\$b.conf: ese backend no esta en la tabla de ambitos") }
+  }
+  foreach ($b in $BrokerAmbits.Keys) { if (-not $confs.ContainsKey($b)) { $out.Add("backends\$b.conf: falta en la fuente") } }
+  # Each ssh-agent backend is optional like a Python program: the service stops when one of its imported seeds is missing, so it
+  # goes in with the elevated seed import (a generated key needs none). Present, its conf is the one generated from its own table,
+  # and it has no parameter file and no folder.
+  foreach ($pins in $BrokerSshAgents) {
+    $sb = $pins.Backend
+    if (-not $confs.ContainsKey($sb)) { continue }
+    $rel = $confs[$sb]
+    if (-not $copy.Contains($rel)) {
+      try { $gtext = ConvertFrom-StrictUtf8 $Files[$rel] $rel; foreach ($r in (Get-BrokerSshAgentConfRefusals $rel $gtext $pins)) { $out.Add($r) } }
+      catch { $out.Add($_.Exception.Message) }
+    }
+    if ($jsons.ContainsKey($sb)) { $out.Add("backends\$sb.json: un backend ssh-agent no lleva archivo de parametros") }
+    $tree = "backends\$sb\"
+    if (@($ManifestPaths | Where-Object { $_.StartsWith($tree, [StringComparison]::OrdinalIgnoreCase) }).Count) {
+      $out.Add("${tree}: un backend ssh-agent no lleva carpeta de programa")
+    }
+  }
+  # Each one-key backend is optional too: the service stops when its key is missing from the store, so it
+  # goes in with its key's hand-in. Present, its conf is the one generated from its own entry, and it has no parameter
+  # file; its tree is judged against the program pin by Test-BrokerInstallSource.
+  foreach ($pins in $BrokerApiKeyBackends) {
+    $kb = $pins.Backend
+    if (-not $confs.ContainsKey($kb)) { continue }
+    $rel = $confs[$kb]
+    if (-not $copy.Contains($rel)) {
+      try { $ktext = ConvertFrom-StrictUtf8 $Files[$rel] $rel; foreach ($r in (Get-BrokerApiKeyConfRefusals $rel $ktext $pins $Roots)) { $out.Add($r) } }
+      catch { $out.Add($_.Exception.Message) }
+    }
+    if ($jsons.ContainsKey($kb)) { $out.Add("backends\$kb.json: un backend de una clave no lleva archivo de parametros") }
+  }
+  # Each Python program backend is optional the same way: the service stops when one of its secrets is missing from the
+  # store. Present, its conf is the one generated from its own entry, and it has no parameter file; its tree is judged
+  # against the entry's pins by Test-BrokerInstallSource.
+  foreach ($pins in $BrokerPythonPrograms) {
+    $pb = $pins.Backend
+    if (-not $confs.ContainsKey($pb)) { continue }
+    $rel = $confs[$pb]
+    if (-not $copy.Contains($rel)) {
+      try { $ptext = ConvertFrom-StrictUtf8 $Files[$rel] $rel; foreach ($r in (Get-BrokerPythonProgramConfRefusals $rel $ptext $pins $Roots)) { $out.Add($r) } }
+      catch { $out.Add($_.Exception.Message) }
+    }
+    if ($jsons.ContainsKey($pb)) { $out.Add("backends\$pb.json: un programa Python no lleva archivo de parametros") }
+  }
+  # Each Node program backend the same way; its tree is rebuilt from its pins by Test-BrokerInstallSource.
+  foreach ($pins in $BrokerNodePrograms) {
+    $nb = $pins.Backend
+    if (-not $confs.ContainsKey($nb)) { continue }
+    $rel = $confs[$nb]
+    if (-not $copy.Contains($rel)) {
+      try { $ntext = ConvertFrom-StrictUtf8 $Files[$rel] $rel; foreach ($r in (Get-BrokerNodeProgramConfRefusals $rel $ntext $pins $Roots)) { $out.Add($r) } }
+      catch { $out.Add($_.Exception.Message) }
+    }
+    if ($jsons.ContainsKey($nb)) { $out.Add("backends\$nb.json: un programa Node no lleva archivo de parametros") }
+  }
+  # The probe, when present: its conf judged here, its tree pinned by Test-BrokerInstallSource. That the rest of the
+  # source is exactly the install is `backend add`'s own check (`others_match_installed`), not this one's.
+  if ($confs.ContainsKey($BrokerProbeBackend)) {
+    $rel = $confs[$BrokerProbeBackend]
+    if (-not $copy.Contains($rel)) {
+      try { $ptext = ConvertFrom-StrictUtf8 $Files[$rel] $rel; foreach ($r in (Get-BrokerProbeConfRefusals $rel $ptext $Roots)) { $out.Add($r) } }
+      catch { $out.Add($_.Exception.Message) }
+    }
+    if ($jsons.ContainsKey($BrokerProbeBackend)) { $out.Add("backends\$BrokerProbeBackend.json: la sonda no lleva archivo de parametros") }
+  }
+
+  $ctxOwner = @{}
+  foreach ($b in $BrokerAmbits.Keys) { $ctxOwner[$BrokerAmbits[$b].Context] = $b }
+
+  $namedJson = @{}
+  foreach ($b in @($confs.Keys | Where-Object { $BrokerAmbits.Contains($_) })) {
+    $rel = $confs[$b]; $a = $BrokerAmbits[$b]
+    if ($copy.Contains($rel)) { continue }
+    try { $text = ConvertFrom-StrictUtf8 $Files[$rel] $rel } catch { $out.Add($_.Exception.Message); continue }
+    $args_ = [Collections.Generic.List[string]]::new()
+    $secrets = 0
+    foreach ($p in (Get-BrokerConfPairs $text)) {
+      $where = "${rel}:$($p.Line)"
+      if ($null -eq $p.Key) { $out.Add("${where}: no es 'clave = valor'"); continue }
+      # Case-sensitive like the broker's `match k`: PowerShell's -eq/-ne ignore case and would let `Secret` slip by.
+      if ($p.Key -cne 'secret' -and $p.Key -ieq 'secret') { $out.Add("${where}: '$($p.Key)' no es la clave 'secret'"); continue }
+      if ($p.Key -cne 'arg' -and $p.Key -ieq 'arg') { $out.Add("${where}: '$($p.Key)' no es la clave 'arg'"); continue }
+      if ($p.Key -ceq 'arg') { $args_.Add($p.Value); continue }
+      if ($p.Key -cne 'secret') { continue }
+      $secrets++
+      $w = [Collections.Generic.List[string]]@($p.Value -split '\s+' | Where-Object { $_ -ne '' })
+      # A trailing `public` (the broker's own spelling, case-sensitive) marks a value its protocol publishes; the
+      # broker itself refuses it on a name not ending in _CLIENT_ID and on a value without a client ID's shape.
+      if ($w.Count -in 2, 4 -and $w[$w.Count - 1] -ceq 'public') { $w.RemoveAt($w.Count - 1) }
+      if ($w.Count -eq 1) { $store = $w[0] }
+      elseif ($w.Count -eq 3 -and $w[1] -ceq 'from') { $store = $w[2] }
+      else { $out.Add("${where}: secret no es 'NAME' ni 'NAME from STORED_NAME' (con 'public' opcional al final)"); continue }
+      $ownPrefix = $store.StartsWith($a.Prefix, [StringComparison]::OrdinalIgnoreCase)
+      if (-not $ownPrefix) { $out.Add("${where}: el nombre guardado '$store' no lleva el prefijo $($a.Prefix) de su ambito") }
+    }
+    if ($secrets -eq 0) { $out.Add("${rel}: no inyecta ningun secreto; el backend no arrancaria con su cliente") }
+    $ci = @(for ($i = 0; $i -lt $args_.Count; $i++) { if ($args_[$i] -ceq '--context') { $i } })
+    if (@($args_ | Where-Object { $_ -like '--context=*' }).Count) { $out.Add("${rel}: --context=valor; se espera '--context' y el valor en el arg siguiente") }
+    if ($ci.Count -ne 1 -or $ci[0] + 1 -ge $args_.Count) { $out.Add("${rel}: --context aparece $($ci.Count) veces; se espera una, seguida de su valor") }
+    elseif ($args_[$ci[0] + 1] -cne $a.Context) { $out.Add("${rel}: --context es '$($args_[$ci[0] + 1])', su ambito es '$($a.Context)'") }
+    $bi = @(for ($i = 0; $i -lt $args_.Count; $i++) { if ($args_[$i] -ceq '--broker-config') { $i } })
+    if ($bi.Count -ne 1 -or $bi[0] + 1 -ge $args_.Count) { $out.Add("${rel}: --broker-config aparece $($bi.Count) veces; se espera una, seguida de su archivo"); continue }
+    $cfg = $args_[$bi[0] + 1]
+    $jb = $null
+    foreach ($k in $jsons.Keys) { if (Test-SamePath $cfg ([IO.Path]::Combine($Roots.Install, 'backends', "$k.json"))) { $jb = $k } }
+    if (-not $jb) { $out.Add("${rel}: su archivo de parametros $cfg no esta en la fuente"); continue }
+    if (-not $namedJson.ContainsKey($jb)) { $namedJson[$jb] = [Collections.Generic.List[string]]::new() }
+    $namedJson[$jb].Add($a.Context)
+  }
+
+  foreach ($k in $jsons.Keys) {
+    $rel = $jsons[$k]
+    if ($copy.Contains($rel)) { continue }
+    try { $doc = (ConvertFrom-StrictUtf8 $Files[$rel] $rel) | ConvertFrom-Json -AsHashtable } catch { $out.Add("${rel}: $($_.Exception.Message)"); continue }
+    $ctxs = $doc['contexts']
+    if ($ctxs -isnot [Collections.IDictionary]) { $out.Add("${rel}: no tiene 'contexts'"); continue }
+    $ports = @{}
+    foreach ($c in $ctxs.Keys) {
+      $owner = $ctxOwner[$c]
+      if (-not $owner) { $out.Add("${rel}: el contexto '$c' no esta en la tabla de ambitos"); continue }
+      $att = [string]$ctxs[$c]['attachments']
+      if (-not (Test-SamePath $att (Get-BrokerDataDir $owner $Roots))) { $out.Add("${rel}: '$c' guarda adjuntos en '$att', no en la carpeta de datos de $owner") }
+      $port = [string]$ctxs[$c]['port']
+      if ($ports.ContainsKey($port)) { $out.Add("${rel}: '$c' y '$($ports[$port])' comparten el puerto $port") } else { $ports[$port] = $c }
+    }
+    foreach ($c in @($namedJson[$k] | Where-Object { $_ })) { if (-not $ctxs.Contains($c)) { $out.Add("${rel}: un backend lo nombra con el contexto '$c', que no declara") } }
+  }
+  ,$out
+}
+
+# The broker's OWN load over the source, unelevated: `broker --check-config` reads the configuration of the install
+# root it runs from (`config::load`: the backends\ shape, every .conf, the isolated-Python check on disk). A scratch
+# root under temp gets broker.exe, a broker.conf naming this user, the source's .conf files with the install root
+# rewritten to the scratch root (byte-for-byte otherwise), its .json files as they are, and the program tree copied.
+# What it cannot reach: the install's ACL steps, the service and the rules-file check, which need elevation.
+# -Exclude leaves out the named backends (their .conf, .json and folder), so a source can be loaded without its probe.
+function Invoke-BrokerLoadPreflight([string]$Source, [string]$BrokerExe, $Roots = (Get-BrokerRoots), [string[]]$Exclude = @()) {
+  $p = [IO.Path]::Combine([IO.Path]::GetTempPath(), "broker-load-preflight-$PID-$([Guid]::NewGuid().ToString('N').Substring(0, 8))")
+  if (Test-Path -LiteralPath $p) { throw "$p ya existe" }
+  [void][IO.Directory]::CreateDirectory((Join-Path $p 'backends'))
+  try {
+    Copy-Item -LiteralPath $BrokerExe -Destination (Join-Path $p 'broker.exe')
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    [IO.File]::WriteAllText((Join-Path $p 'broker.conf'), "client-sid = $sid`n", $utf8)
+    foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $Source 'backends') -File)) {
+      if ($f.BaseName -in $Exclude) { continue }
+      $dest = Join-Path $p "backends\$($f.Name)"
+      if ($f.Extension -eq '.conf') {
+        $text = ConvertFrom-StrictUtf8 ([IO.File]::ReadAllBytes($f.FullName)) $f.Name
+        # A backend the service answers itself (`kind = ...`, the ssh-agent) names no path, so it is loaded as it is.
+        $served = @(Get-BrokerConfPairs $text | Where-Object { $_.Key -ceq 'kind' }).Count -gt 0
+        if ($served) { Copy-Item -LiteralPath $f.FullName -Destination $dest; continue }
+        if (-not $text.Contains($Roots.Install)) { throw "$($f.Name) no nombra la raiz de instalacion $($Roots.Install)" }
+        [IO.File]::WriteAllText($dest, $text.Replace($Roots.Install, $p), $utf8)
+      } else { Copy-Item -LiteralPath $f.FullName -Destination $dest }
+    }
+    foreach ($d in (Get-ChildItem -LiteralPath (Join-Path $Source 'backends') -Directory)) {
+      if ($d.Name -in $Exclude) { continue }
+      $rc = & (Join-Path ([Environment]::SystemDirectory) 'robocopy.exe') $d.FullName (Join-Path $p "backends\$($d.Name)") /E /COPY:D /R:0 /W:0 /NJH /NJS /NDL /NFL /NP
+      if ($LASTEXITCODE -ge 8) { throw "robocopy de $($d.Name) salio con $LASTEXITCODE" }
+    }
+    $out = & (Join-Path $p 'broker.exe') --check-config 2>&1 | ForEach-Object { "$_" }
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = @($out); Root = $p }
+  } finally {
+    Remove-Item -LiteralPath $p -Recurse -Force
+  }
+}
+
+# The broker's own load over a source, JUDGED. Without a probe the load must pass. With one, it must refuse for the
+# probe's reason only - exit 2 and one line naming the probe's conf with the virtual-environment refusal - AND the same
+# source without the probe must load: a probe that fails for another reason, or a source whose other backends no longer
+# load, refuses here instead of rolling an enable back for a reason nobody intended. Returns Ok and the lines to report.
+function Test-BrokerSourceLoad([string]$Source, [string]$BrokerExe, $Roots = (Get-BrokerRoots)) {
+  $lines = [Collections.Generic.List[string]]::new()
+  $pf = Invoke-BrokerLoadPreflight $Source $BrokerExe $Roots
+  $lines.Add("carga del broker (--check-config) sobre la fuente: sale con $($pf.ExitCode)")
+  foreach ($l in $pf.Output) { $lines.Add("  $l") }
+  if (-not (Test-Path -LiteralPath (Join-Path $Source "backends\$BrokerProbeBackend.conf"))) {
+    return [pscustomobject]@{ Ok = ($pf.ExitCode -eq 0); Lines = $lines }
+  }
+  $b = [regex]::Escape($BrokerProbeBackend)
+  $pattern = '^' + [regex]::Escape($BrokerName) + ": .*\\backends\\$b\.conf: .*\\backends\\$b\\python\.exe belongs to a virtual environment"
+  $expected = $pf.ExitCode -eq 2 -and $pf.Output.Count -eq 1 -and $pf.Output[0] -match $pattern
+  $lines.Add($(if ($expected) { '  -> la sonda falla la carga por su carpeta pyvenv.cfg, como se espera' }
+    else { '  -> NO es la falla esperada de la sonda (codigo 2 y una sola linea: su .conf y "belongs to a virtual environment")' }))
+  $base = Invoke-BrokerLoadPreflight $Source $BrokerExe $Roots -Exclude $BrokerProbeBackend
+  $lines.Add("carga del broker sobre la misma fuente sin la sonda: sale con $($base.ExitCode)")
+  foreach ($l in $base.Output) { $lines.Add("  $l") }
+  [pscustomobject]@{ Ok = ($expected -and $base.ExitCode -eq 0); Lines = $lines }
+}
+
+# Reads the manifest of a source, re-hashes each top-level backend file it pins and judges those bytes.
+# -Copied lists the top-level backend files the generator COPIED from the install tree (`backends\<name>.conf|.json`).
+# Each must be in the manifest and byte-equal to its installed counterpart, which is read unelevated from the
+# admin-owned install tree, so that read cannot be steered; only one that passes is exempt from the library's content
+# judgement. A listed path with no installed counterpart, or one differing by a byte, is REFUSED and stays judged by the
+# library too. An absent or empty list judges every file against the library.
+# The list is written from an agent seat, which is why every one of those failures is a refusal and never a pass.
+# Returns @{ ManifestSha256; Files (rel -> sha256); Copied; SecretLines; Refusals }.
+function Test-BrokerInstallSource([string]$Source, $Roots = (Get-BrokerRoots), [string[]]$Copied = @()) {
+  $manifestPath = Join-Path $Source 'SHA256SUMS'
+  $mbytes = [IO.File]::ReadAllBytes($manifestPath)
+  $msha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($mbytes))
+  $refusals = [Collections.Generic.List[string]]::new()
+  $files = @{}; $hashes = [ordered]@{}; $paths = [Collections.Generic.List[string]]::new(); $manifested = @{}
+  foreach ($line in ((ConvertFrom-StrictUtf8 $mbytes 'SHA256SUMS') -split "`r?`n")) {
+    if ($line.Trim() -eq '') { continue }
+    $i = $line.IndexOf('  ')
+    if ($i -ne 64) { $refusals.Add("SHA256SUMS: linea mal formada '$line'"); continue }
+    $want = $line.Substring(0, 64).ToUpperInvariant(); $rel = $line.Substring(66).TrimEnd().Replace('/', '\')
+    $paths.Add($rel)
+    $manifested[$rel] = $want
+    if ($rel -notmatch '^backends\\[^\\]+\.(conf|json)$') { continue }
+    try { $bytes = [IO.File]::ReadAllBytes((Join-Path $Source $rel)) } catch { $refusals.Add("${rel}: no se pudo leer ($($_.Exception.Message))"); continue }
+    $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    if ($got -ne $want) { $refusals.Add("${rel}: no coincide con el manifiesto (tiene $got)"); continue }
+    $files[$rel] = $bytes; $hashes[$rel] = $got
+  }
+  $equalCopies = [Collections.Generic.List[string]]::new()
+  foreach ($c in @($Copied | Where-Object { $_ })) {
+    $rel = $c.Replace('/', '\')
+    if ($rel -notmatch '^backends\\[^\\]+\.(conf|json)$') { $refusals.Add("${rel}: figura como copiado pero no es un archivo de primer nivel de backends\"); continue }
+    $key = @($files.Keys | Where-Object { Test-SamePath $_ $rel })
+    if ($key.Count -ne 1) { $refusals.Add("${rel}: figura como copiado pero el manifiesto no lo fija"); continue }
+    $installed = Join-Path $Roots.Install $key[0]
+    if (-not [IO.File]::Exists($installed)) { $refusals.Add("${rel}: figura como copiado pero no hay $installed con que compararlo"); continue }
+    try { $ibytes = [IO.File]::ReadAllBytes($installed) } catch { $refusals.Add("${rel}: no se pudo leer $installed ($($_.Exception.Message))"); continue }
+    if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$files[$key[0]], [byte[]]$ibytes)) { $refusals.Add("${rel}: figura como copiado pero difiere de $installed"); continue }
+    $equalCopies.Add($key[0])
+  }
+  foreach ($r in (Get-BrokerAmbitRefusals $files $Roots $paths.ToArray() $equalCopies.ToArray())) { $refusals.Add($r) }
+  # Each one-key backend's tree is its one program at its pin. A tree COPIED from the install is left to `backend add`.
+  foreach ($pins in $BrokerApiKeyBackends) {
+    $kConf = "backends\$($pins.Backend).conf"
+    if ($files.ContainsKey($kConf) -and -not @($equalCopies | Where-Object { Test-SamePath $_ $kConf }).Count) {
+      foreach ($r in (Get-BrokerApiKeyTreeRefusals $pins $manifested $Source)) { $refusals.Add($r) }
+    }
+  }
+  # Each Python program's pinned modules and files, and its clone. A tree COPIED from the install is left to `backend add`.
+  foreach ($pins in $BrokerPythonPrograms) {
+    $pConf = "backends\$($pins.Backend).conf"
+    if ($files.ContainsKey($pConf) -and -not @($equalCopies | Where-Object { Test-SamePath $_ $pConf }).Count) {
+      foreach ($r in (Get-BrokerPythonProgramTreeRefusals $pins $manifested $paths.ToArray() $Source)) { $refusals.Add($r) }
+    }
+  }
+  # Each Node program's tree is exactly what its pins make. A tree COPIED from the install is not rebuilt here: `backend
+  # add` itself refuses a source whose serving backends differ from what is installed (`others_match_installed`).
+  foreach ($pins in $BrokerNodePrograms) {
+    $nConf = "backends\$($pins.Backend).conf"
+    if ($files.ContainsKey($nConf) -and -not @($equalCopies | Where-Object { Test-SamePath $_ $nConf }).Count) {
+      foreach ($r in (Get-BrokerNodeProgramTreeRefusals $pins $manifested)) { $refusals.Add($r) }
+    }
+  }
+  # The probe's tree is exactly its fixed files at their digests, on disk and in the manifest: the pyvenv.cfg folder is
+  # what makes the load refuse, and nothing in it may be a program that could run.
+  if ($files.ContainsKey("backends\$BrokerProbeBackend.conf")) {
+    $pins = Get-BrokerProbePins
+    $tree = "backends\$BrokerProbeBackend\"
+    foreach ($rel in @($paths | Where-Object { $_.StartsWith($tree, [StringComparison]::OrdinalIgnoreCase) })) {
+      if (-not @($pins.Keys | Where-Object { Test-SamePath $_ $rel }).Count) { $refusals.Add("${rel}: no es un archivo de la sonda") }
+    }
+    foreach ($rel in $pins.Keys) {
+      if (-not $manifested.ContainsKey($rel)) { $refusals.Add("${rel}: el manifiesto no lo fija"); continue }
+      if ($manifested[$rel] -ne $pins[$rel]) { $refusals.Add("${rel}: el manifiesto lo fija en $($manifested[$rel]), el pin es $($pins[$rel])"); continue }
+      try { $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $Source $rel)))) }
+      catch { $refusals.Add("${rel}: no se pudo leer ($($_.Exception.Message))"); continue }
+      if ($got -ne $pins[$rel]) { $refusals.Add("${rel}: tiene $got, el pin es $($pins[$rel])") }
+      $hashes[$rel] = $got
+    }
+  }
+  $secretLines = foreach ($rel in ($files.Keys | Where-Object { $_ -like '*.conf' } | Sort-Object)) {
+    foreach ($p in (Get-BrokerConfPairs ([Text.Encoding]::UTF8.GetString($files[$rel])))) { if ($p.Key -ieq 'secret') { "${rel}: secret = $($p.Value)" } }
+  }
+  [pscustomobject]@{ ManifestSha256 = $msha; Files = $hashes; Copied = $equalCopies.ToArray(); SecretLines = @($secretLines); Refusals = $refusals }
+}
+
+# Built last, once every function it needs is defined. A table that does not validate stops the dot-source.
+$BrokerAmbits = New-BrokerAmbitTable
