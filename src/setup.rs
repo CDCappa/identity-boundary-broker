@@ -305,6 +305,57 @@ pub fn parse_packages(text: &str) -> Result<Vec<Package>, String> {
     Ok(out)
 }
 
+/// The folder of the extracted release that holds the runtime archives a server outside the reviewed list is prepared
+/// with.
+pub const RUNTIMES: &str = "runtimes";
+
+/// Which interpreter a runtime archive carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeKind {
+    /// Node.js's own Windows zip, `node-v<version>-win-x64.zip`: `node.exe` and `npm`.
+    Node,
+    /// Python's NuGet package, `python.<version>.nupkg`: `tools\python.exe` and `pip`.
+    Python,
+}
+
+/// A runtime archive a release carries under `RUNTIMES`, anchored by the SHA-256 the setup image embeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runtime {
+    pub kind: RuntimeKind,
+    pub file: String,
+    pub sha256: [u8; 32],
+}
+
+/// The runtime list a setup image carries: `<SHA-256>  <archive file name>` per line, at most one archive of each kind.
+/// A name that is not a plain file name, or that names no known kind, is an error. Empty text is a release that
+/// prepares no server outside its reviewed list.
+pub fn parse_runtimes(text: &str) -> Result<Vec<Runtime>, String> {
+    let mut out: Vec<Runtime> = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let (hash, file) = line.split_once("  ").ok_or(format!("runtime line {}: expected `<sha256>  <file>`", n + 1))?;
+        let sha256 = parse_sha256(hash).ok_or(format!("runtime line {}: not a SHA-256 digest", n + 1))?;
+        if !crate::install::is_plain_component(file) {
+            return Err(format!("runtime line {}: `{file}` is not a plain file name", n + 1));
+        }
+        let kind = if file.starts_with("node-v") && file.ends_with("-win-x64.zip") {
+            RuntimeKind::Node
+        } else if file.starts_with("python.") && file.ends_with(".nupkg") {
+            RuntimeKind::Python
+        } else {
+            return Err(format!("runtime line {}: `{file}` is neither node-v<version>-win-x64.zip nor python.<version>.nupkg", n + 1));
+        };
+        if out.iter().any(|r| r.kind == kind) {
+            return Err(format!("runtime line {}: a second {kind:?} runtime", n + 1));
+        }
+        out.push(Runtime { kind, file: file.to_string(), sha256 });
+    }
+    Ok(out)
+}
+
 /// What staging one package needs, read from the extracted release: the package manifest (its SHA-256 must equal the
 /// embedded one, so the text is anchored by the image) and, from it, every file with its digest, `broker.exe` first.
 /// The paths are relative to the release folder and the stage alike.
@@ -484,6 +535,25 @@ mod tests {
         fs::write(src.join("relay.exe"), relay).unwrap();
         fs::write(src.join("backends").join("g.conf"), conf).unwrap();
         src
+    }
+
+    #[test]
+    fn a_runtime_list_names_one_archive_of_each_kind() {
+        assert!(parse_runtimes("").unwrap().is_empty());
+        let r = parse_runtimes(&format!("{H}  node-v24.22.3-win-x64.zip\n{H}  python.3.13.17.nupkg\n")).unwrap();
+        assert_eq!(r.iter().map(|r| r.kind).collect::<Vec<_>>(), [RuntimeKind::Node, RuntimeKind::Python]);
+        assert_eq!(r[0].file, "node-v24.22.3-win-x64.zip");
+        for bad in [
+            format!("{H}  node-v24.22.3-win-x64.zip\n{H}  node-v22.0.0-win-x64.zip\n"),
+            format!("{H}  python.exe\n"),
+            format!("{H}  ..\\python.3.13.17.nupkg\n"),
+            format!("{H}  runtimes\\node-v24.22.3-win-x64.zip\n"),
+            format!("{H}  node-v24.22.3-win-x64.zip:x\n"),
+            format!("{H} node-v24.22.3-win-x64.zip\n"),
+            "xyz  python.3.13.17.nupkg\n".to_string(),
+        ] {
+            assert!(parse_runtimes(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
