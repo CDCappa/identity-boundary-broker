@@ -32,6 +32,9 @@ use windows_sys::Win32::UI::Shell::{FOLDERID_System, FOLDERID_Windows};
 /// The report the stage leaves beside `backends\`.
 pub const REPORT: &str = "stage-report.txt";
 
+/// The one index pip is pointed at, named explicitly so nothing pip might read can choose another.
+pub const PYPI_INDEX: &str = "https://pypi.org/simple";
+
 /// `name==version` per package of a pip requirements lock, names normalised; options and comments skipped.
 pub fn parse_lock(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
@@ -245,6 +248,45 @@ pub fn copy_wheels(source: &Path, target: &Path) -> Result<Vec<(String, [u8; 32]
     Ok(copied)
 }
 
+/// Unpacks the `tools\` folder of a NuGet `python` package, given as bytes already checked by the caller, into
+/// `target` (which must not exist), and writes the `._pth` beside its DLL. Returns `python.exe` and the DLL's stem.
+/// The bytes are written once into `scratch` and the system's `tar.exe` extracts that copy, never the caller's path.
+/// Without the `._pth`, the interpreter would read module paths from the registry, which the user can write.
+pub fn unpack_python(package: &[u8], scratch: &Path, target: &Path) -> Result<(std::path::PathBuf, String), String> {
+    let system = known_folder(&FOLDERID_System)?;
+    let windows = known_folder(&FOLDERID_Windows)?;
+    let copy = scratch.join("python.nupkg");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&copy)
+        .and_then(|mut f| f.write_all(package))
+        .map_err(|e| format!("{}: {e}", copy.display()))?;
+    let unpacked = scratch.join("python-package");
+    fs::create_dir(&unpacked).map_err(|e| format!("{}: {e}", unpacked.display()))?;
+    let tar = Command::new(system.join("tar.exe"))
+        .args(["-xf"]).arg(&copy).arg("-C").arg(&unpacked).arg("tools")
+        .env_clear().env("SystemRoot", &windows)
+        .current_dir(scratch)
+        .status().map_err(|e| format!("tar.exe: {e}"))?;
+    if !tar.success() {
+        return Err(format!("tar.exe could not extract the package ({tar})"));
+    }
+    fs::rename(unpacked.join("tools"), target).map_err(|e| format!("{}: {e}", target.display()))?;
+    let python = target.join("python.exe");
+    let dll_stem = fs::read_dir(target).map_err(|e| format!("{}: {e}", target.display()))?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|n| n.strip_suffix(".dll").map(str::to_string))
+        .find(|s| s.len() > "python3".len() && s.starts_with("python3") && s["python3".len()..].bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("the package holds no python3NN.dll")?;
+    if !python.is_file() {
+        return Err("the package holds no python.exe".into());
+    }
+    let pth = target.join(format!("{dll_stem}._pth"));
+    fs::write(&pth, pth_text(&dll_stem)).map_err(|e| format!("{}: {e}", pth.display()))?;
+    Ok((python, dll_stem))
+}
+
 pub fn stage(
     out: &Path,
     backend: &str,
@@ -280,34 +322,10 @@ pub fn stage(
     for d in [&backends, &scratch] {
         fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    // The checked bytes are what gets extracted: written once into the stage, never re-read from the caller's path.
-    let copy = scratch.join("python.nupkg");
-    fs::write(&copy, &package).map_err(|e| format!("{}: {e}", copy.display()))?;
     let system = known_folder(&FOLDERID_System)?;
     let windows = known_folder(&FOLDERID_Windows)?;
-    let unpacked = scratch.join("package");
-    fs::create_dir(&unpacked).map_err(|e| format!("{}: {e}", unpacked.display()))?;
-    let tar = Command::new(system.join("tar.exe"))
-        .args(["-xf"]).arg(&copy).arg("-C").arg(&unpacked).arg("tools")
-        .env_clear().env("SystemRoot", &windows)
-        .current_dir(&scratch)
-        .status().map_err(|e| format!("tar.exe: {e}"))?;
-    if !tar.success() {
-        return Err(format!("tar.exe could not extract the package ({tar})"));
-    }
-    fs::rename(unpacked.join("tools"), &target).map_err(|e| format!("{}: {e}", target.display()))?;
-
-    let python = target.join("python.exe");
-    let dll_stem = fs::read_dir(&target).map_err(|e| format!("{}: {e}", target.display()))?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter_map(|n| n.strip_suffix(".dll").map(str::to_string))
-        .find(|s| s.len() > "python3".len() && s.starts_with("python3") && s["python3".len()..].bytes().all(|b| b.is_ascii_digit()))
-        .ok_or("the package holds no python3NN.dll")?;
-    if !python.is_file() {
-        return Err("the package holds no python.exe".into());
-    }
+    let (python, dll_stem) = unpack_python(&package, &scratch, &target)?;
     let pth = target.join(format!("{dll_stem}._pth"));
-    fs::write(&pth, pth_text(&dll_stem)).map_err(|e| format!("{}: {e}", pth.display()))?;
 
     let local_wheels = match wheels {
         Some(dir) => {
@@ -319,6 +337,7 @@ pub fn stage(
     let log = out.join("pip.log");
     let mut pip = Command::new(&python);
     pip.args(["-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input", "install",
+              "--index-url", PYPI_INDEX,
               "--only-binary=:all:", "--require-hashes", "--no-deps", "--no-compile", "--no-cache-dir",
               "--no-warn-script-location", "--log"]).arg(&log);
     if let Some((_, copy)) = &local_wheels {

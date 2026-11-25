@@ -16,6 +16,7 @@ pub mod hostkey;
 pub mod install;
 pub mod jsonrpc;
 pub mod policy;
+pub mod prepare;
 pub mod redact;
 pub mod rules;
 pub mod seedkeys;

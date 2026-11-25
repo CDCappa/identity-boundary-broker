@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use identity_boundary_broker::digest::to_hex;
 use identity_boundary_broker::{
-    account_sid, install, is_user_account, setup, sid_to_string, token_is_elevated, token_user_sid, NAME,
+    account_sid, install, is_user_account, prepare, setup, sid_to_string, token_is_elevated, token_user_sid, NAME,
 };
 use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
@@ -15,6 +15,8 @@ const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/release-manifest.
 const BROKER_SHA256: &str = include_str!(concat!(env!("OUT_DIR"), "/release-broker-sha256.txt"));
 /// The release's optional backends, `<package manifest SHA-256>  <backend>` per line (`build.rs`); empty when it has none.
 const PACKAGES: &str = include_str!(concat!(env!("OUT_DIR"), "/release-packages.txt"));
+/// The release's runtime archives, `<SHA-256>  <archive file name>` per line (`build.rs`); empty when it has none.
+const RUNTIMES: &str = include_str!(concat!(env!("OUT_DIR"), "/release-runtimes.txt"));
 
 fn main() -> ExitCode {
     // From here on, a DLL loads from System32 only. An installer run from `Downloads` is the
@@ -29,8 +31,11 @@ fn main() -> ExitCode {
         ["--uninstall"] => uninstall(),
         ["--add"] => list_packages(),
         ["--add", backend] => add(backend),
+        ["--prepare", rest @ ..] => prepare(rest),
         _ => {
             eprintln!("usage: ibb-setup [--uninstall | --add [<backend>]]   (in an administrator's console, from the extracted release)");
+            eprintln!("       ibb-setup --prepare <npm:<name>@<version> | pypi:<name>==<version>> --backend <name> --key-var <VAR> [--entry <name>]");
+            eprintln!("                 (in an ordinary console, NOT as administrator)");
             return ExitCode::from(2);
         }
     };
@@ -152,6 +157,38 @@ fn run() -> Result<(), String> {
         println!("To add one later: ibb-setup --add <name>, in an administrator's console.");
     }
     Ok(())
+}
+
+/// `ibb-setup --prepare`: a server outside the reviewed list, built into a package for `--add-unreviewed`. The
+/// steps and their reasons are in the library's `prepare` module.
+fn prepare(args: &[&str]) -> Result<(), String> {
+    let request = prepare::parse_request(args)?;
+    setup::parse_release(MANIFEST, BROKER_SHA256)?;
+    let runtimes = setup::parse_runtimes(RUNTIMES)?;
+    if runtimes.is_empty() {
+        return Err("this release carries no runtime, so it prepares no server outside its reviewed list".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this executable ({e})"))?;
+    let release = exe.parent().ok_or("this executable has no parent folder")?;
+    if packages_named(&request.backend)? {
+        return Err(format!("{} is the name of a server this release reviewed; add it with ibb-setup --add {}", request.backend, request.backend));
+    }
+    println!("Preparing {}. This fetches the server and its dependencies; nothing of it runs here.", request.backend);
+    let p = prepare::prepare(release, &runtimes, &request)?;
+    println!();
+    println!("Prepared {}: {} packages, {} files.", request.backend, p.packages, p.files);
+    println!("It will run, contained: {}", p.command);
+    println!("Package folder: {}", p.package.display());
+    println!("Package manifest SHA-256: {}", to_hex(&p.manifest_sha256));
+    println!();
+    println!("To add it, in an administrator's console:");
+    println!("  ibb-setup --add-unreviewed \"{}\" --manifest-sha256 {}", p.package.display(), to_hex(&p.manifest_sha256));
+    Ok(())
+}
+
+/// True when `backend` names one of the release's reviewed packages.
+fn packages_named(backend: &str) -> Result<bool, String> {
+    Ok(setup::parse_packages(PACKAGES)?.iter().any(|p| p.backend == backend))
 }
 
 /// `ibb-setup --add`: the optional backends this release carries.
