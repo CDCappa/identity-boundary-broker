@@ -258,6 +258,14 @@ pub fn write_manifest(package: &Path, backend: &str) -> Result<([u8; 32], usize)
     Ok((sha256(text.as_bytes())?, lines.len()))
 }
 
+/// The arguments a prepared npm server's `node.exe` starts with: `script`, after two flags. Node resolves the real path
+/// of every module by an lstat of each folder from the drive root, and a contained process may not read the attributes
+/// of `C:\`, so without the flags node ends with EPERM before it runs anything. The flags keep each path as given; the
+/// tree holds no link (the walk after `npm ci` refuses one), so the path as given is the real one.
+fn node_args(script: &Path) -> Vec<String> {
+    vec!["--preserve-symlinks".into(), "--preserve-symlinks-main".into(), script.to_string_lossy().into_owned()]
+}
+
 /// A new folder under the user's temp folder, created here and never reused.
 fn new_scratch() -> Result<PathBuf, String> {
     let mut bytes = [0u8; 8];
@@ -440,7 +448,7 @@ pub fn prepare(release: &Path, runtimes: &[Runtime], request: &Request) -> Resul
             }
             let installed = root.join("backends").join(backend);
             let script = installed.join("app").join("node_modules").join(name.replace('/', "\\")).join(&bin);
-            (installed.join("node.exe"), vec![script.to_string_lossy().into_owned()], packages)
+            (installed.join("node.exe"), node_args(&script), packages)
         }
         Source::Pypi { name, version } => {
             let report = scratch.join("pip-report.json");
@@ -550,11 +558,12 @@ mod tests {
     #[test]
     fn the_conf_is_contained_and_parses() {
         let root = Path::new(r"C:\Program Files\identity-boundary-broker");
-        let conf = conf_text(&root.join(r"backends\a\node.exe"), &[root.join(r"backends\a\app\x.js").to_string_lossy().into_owned()],
-            "A_KEY", "A_A_KEY");
+        let script = root.join(r"backends\a\app\x.js");
+        let conf = conf_text(&root.join(r"backends\a\node.exe"), &node_args(&script), "A_KEY", "A_A_KEY");
         assert!(conf.contains("isolation = lpac\n") && conf.contains("secret = A_KEY from A_A_KEY\n"), "{conf}");
         let parsed = config::parse_backend(&conf, root).unwrap();
         assert_eq!(parsed.secrets.len(), 1);
+        assert_eq!(parsed.args, ["--preserve-symlinks", "--preserve-symlinks-main", &*script.to_string_lossy()]);
         let py = conf_text(&root.join(r"backends\p\python.exe"),
             &["-I".into(), "-c".into(), "import sys; import m as _m; sys.exit(_m.main())".into()], "K", "P_K");
         assert_eq!(config::parse_backend(&py, root).unwrap().args[2], "import sys; import m as _m; sys.exit(_m.main())");
