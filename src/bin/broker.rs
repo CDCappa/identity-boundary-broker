@@ -458,6 +458,11 @@ fn start(stop: HANDLE) -> Result<Running, String> {
     let (base_env, home) = built_environment()?;
     let mut backends = Vec::new();
     for (name, cfg) in configs {
+        // A backend marked for isolation never starts with the ordinary token: until the contained start exists,
+        // the service refuses it.
+        if cfg.contained {
+            return Err(format!("backend {name}: isolation = {} is not built in this version", config::ISOLATION_LPAC));
+        }
         let mut loaded = Vec::new();
         for s in &cfg.secrets {
             loaded.push((s, load_secret(&secrets_dir, &s.store)?));

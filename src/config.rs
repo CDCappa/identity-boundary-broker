@@ -81,6 +81,10 @@ pub struct BackendConfig {
     pub max_line_bytes: usize,
     /// `armed-env`: the variable and the value it takes while the backend is armed. `None`: it cannot be armed.
     pub armed_env: Option<(String, String)>,
+    /// `isolation = lpac`: the backend starts inside its own less-privileged AppContainer, with an environment built
+    /// from nothing (its `env` and secrets, `LOCALAPPDATA` and `SystemRoot`) and no handle but its three streams. It
+    /// is the shape for a backend the machine's administrator admitted without a review of its code.
+    pub contained: bool,
 }
 
 impl BackendConfig {
@@ -187,6 +191,7 @@ pub fn parse_backend(text: &str, root: &Path) -> Result<BackendConfig, String> {
     let mut max_sessions = None;
     let mut max_line_bytes = None;
     let mut armed_env: Option<(String, String)> = None;
+    let mut contained = None;
 
     for (n, kv) in lines(text) {
         let (k, v) = kv?;
@@ -280,8 +285,22 @@ pub fn parse_backend(text: &str, root: &Path) -> Result<BackendConfig, String> {
                 }
                 armed_env = Some((name.to_string(), value.trim().to_string()));
             }
+            "isolation" => {
+                if contained.is_some() {
+                    return Err(format!("line {n}: isolation given twice"));
+                }
+                if v != ISOLATION_LPAC {
+                    return Err(format!("line {n}: isolation takes one value, {ISOLATION_LPAC}"));
+                }
+                contained = Some(true);
+            }
             _ => return Err(format!("line {n}: unknown key `{k}`")),
         }
+    }
+    let contained = contained.unwrap_or(false);
+    // Arming opens a backend's write path, which only a reviewed backend has.
+    if contained && armed_env.is_some() {
+        return Err("a backend with isolation cannot have armed-env".into());
     }
     if let Some((name, value)) = &armed_env {
         match env.iter().find(|(e, _)| e.eq_ignore_ascii_case(name)) {
@@ -304,8 +323,13 @@ pub fn parse_backend(text: &str, root: &Path) -> Result<BackendConfig, String> {
         max_sessions: max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS),
         max_line_bytes: max_line_bytes.unwrap_or(DEFAULT_MAX_LINE_BYTES),
         armed_env,
+        contained,
     })
 }
+
+/// The one value `isolation` takes: a less-privileged AppContainer, which also ignores grants to
+/// `ALL APPLICATION PACKAGES`.
+pub const ISOLATION_LPAC: &str = "lpac";
 
 /// The `kind` value of a backend that the service answers itself, the ssh-agent protocol.
 pub const SSH_AGENT_KIND: &str = "ssh-agent";
@@ -702,6 +726,19 @@ mod tests {
         let plain = backend(&format!("{p}env = M=r\n")).unwrap();
         assert_eq!(plain.armed_env, None);
         assert_eq!(plain.armed_env_entries(), None);
+    }
+
+    #[test]
+    fn isolation_takes_lpac_once_and_never_with_arming() {
+        let p = "program = C:\\Program Files\\identity-boundary-broker\\x.exe\n";
+        assert!(backend(&format!("{p}isolation = lpac\nsecret = KEY\n")).unwrap().contained);
+        assert!(!backend(p).unwrap().contained);
+        // Refused: another value, an empty one, twice, and together with armed-env.
+        assert!(backend(&format!("{p}isolation = appcontainer\n")).unwrap_err().contains("one value, lpac"));
+        assert!(backend(&format!("{p}isolation =\n")).is_err());
+        assert!(backend(&format!("{p}isolation = lpac\nisolation = lpac\n")).unwrap_err().contains("twice"));
+        let armed = format!("{p}isolation = lpac\nenv = M=r\nmax-sessions = 1\narmed-env = M=w\n");
+        assert!(backend(&armed).unwrap_err().contains("cannot have armed-env"));
     }
 
     #[test]
