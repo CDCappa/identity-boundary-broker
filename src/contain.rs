@@ -12,11 +12,11 @@
 //! block lacks `LOCALAPPDATA` (error 203), and Windows then adds `TEMP` and `TMP` inside the container's own folder.
 
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
@@ -37,6 +37,8 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
+use crate::acl::Ace;
+use crate::tree::read_security;
 use crate::wide;
 
 /// The well-known SID of the `internetClient` capability.
@@ -100,6 +102,108 @@ pub fn ensure_profile(name: &str) -> Result<ContainerSid, String> {
         return Err(format!("AppContainer profile {name}: DeriveAppContainerSidFromAppContainerName 0x{hr:08X}"));
     }
     Ok(ContainerSid(sid))
+}
+
+/// The SID of the AppContainer `name`, derived from the name alone: nothing is created and no profile need exist.
+pub fn derive_sid(name: &str) -> Result<ContainerSid, String> {
+    let n = wide(name);
+    let mut sid: PSID = null_mut();
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(n.as_ptr(), &mut sid) };
+    if hr != 0 {
+        return Err(format!("AppContainer {name}: DeriveAppContainerSidFromAppContainerName 0x{hr:08X}"));
+    }
+    Ok(ContainerSid(sid))
+}
+
+/// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`: the most a contained backend's own folder may grant its package.
+pub const READ_EXECUTE: u32 = 0x0012_00A9;
+
+/// Every SID an application package can carry starts here: `ALL APPLICATION PACKAGES`, `ALL RESTRICTED APPLICATION
+/// PACKAGES`, each package's own SID and every capability.
+const PACKAGE_AUTHORITY: &str = "S-1-15-";
+
+/// The judgement on one object of the program tree. No ACE may name an application package, with one exception: an
+/// allow ACE of read and execute at most, naming the package SID of the contained backend whose own folder holds the
+/// object, on that folder itself or inherited from it. `own` is that SID and whether the object is the folder itself,
+/// `None` anywhere else in the tree. `aces` is `None` for a null DACL, which grants every package everything.
+pub fn judge_package_aces(aces: Option<&[Ace]>, own: Option<(&str, bool)>) -> Result<(), String> {
+    let aces = aces.ok_or("has a null DACL, which grants every application package full control")?;
+    for ace in aces.iter().filter(|a| a.sid.starts_with(PACKAGE_AUTHORITY)) {
+        let exception = match own {
+            Some((sid, is_folder)) => {
+                ace.allows && ace.sid == sid && (is_folder || ace.inherited) && ace.mask & !READ_EXECUTE == 0
+            }
+            None => false,
+        };
+        if !exception {
+            return Err(format!(
+                "an {} ACE names the application package {} with the rights 0x{:08x}",
+                if ace.allows { "allow" } else { "deny" },
+                ace.sid,
+                ace.mask
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The program tree's rule for application packages, checked when the service starts and again before every start of
+/// a contained backend, because an ACE added after the install is the case it exists for.
+pub struct TreeRule {
+    root: PathBuf,
+    /// Each contained backend's name and its package SID, derived from the name at the check.
+    contained: Vec<(String, String)>,
+}
+
+impl TreeRule {
+    /// The rule for the program tree `root` and the contained backends `names`.
+    pub fn new(root: &Path, names: &[&str]) -> Result<TreeRule, String> {
+        let mut contained = Vec::new();
+        for name in names {
+            contained.push((name.to_string(), derive_sid(&profile_name(name)?)?.to_string_form()?));
+        }
+        Ok(TreeRule { root: root.to_path_buf(), contained })
+    }
+
+    /// Judges every folder and file of the tree, the root included, through handles that do not follow a reparse
+    /// point. A link anywhere in the tree refuses, as does any object that cannot be read.
+    pub fn verify(&self) -> Result<(), String> {
+        self.walk(&self.root)
+    }
+
+    fn walk(&self, dir: &Path) -> Result<(), String> {
+        self.judge(dir, true)?;
+        let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let kind = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            if kind.is_dir() {
+                self.walk(&entry.path())?;
+            } else {
+                self.judge(&entry.path(), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn judge(&self, path: &Path, directory: bool) -> Result<(), String> {
+        let security = read_security(path, directory)?;
+        judge_package_aces(security.aces.as_deref(), self.own(path)).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The package SID of the contained backend whose own folder `backends\<backend>\` holds `path`, and whether `path`
+    /// is that folder itself.
+    fn own(&self, path: &Path) -> Option<(&str, bool)> {
+        let parts: Vec<_> = path.strip_prefix(&self.root).ok()?.components().collect();
+        if parts.len() < 2 || !parts[0].as_os_str().eq_ignore_ascii_case("backends") {
+            return None;
+        }
+        let folder = parts[1].as_os_str();
+        self.contained
+            .iter()
+            .find(|(name, _)| folder.eq_ignore_ascii_case(name.as_str()))
+            .map(|(_, sid)| (sid.as_str(), parts.len() == 2))
+    }
 }
 
 /// Deletes the AppContainer profile `name` of the calling account. A profile that does not exist is not an error.
@@ -393,6 +497,123 @@ mod tests {
         assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quote(r"C:\dir with space\"), r#""C:\dir with space\\""#);
         assert_eq!(quote(r"a\\b c"), r#""a\\b c""#);
+    }
+
+    const OWN: &str = "S-1-15-2-11-22-33-44-55-66-77";
+    const OTHER: &str = "S-1-15-2-99-88-77-66-55-44-33";
+
+    fn ace(allows: bool, inherited: bool, mask: u32, sid: &str) -> Ace {
+        Ace { allows, inherit_only: false, inherited, mask, sid: sid.into() }
+    }
+
+    #[test]
+    fn only_the_own_package_reading_its_own_folder_passes() {
+        let base = [ace(true, false, 0x1F01FF, "S-1-5-18"), ace(true, false, 0x1200A9, "S-1-5-32-545")];
+        // Control: the own SID, read and execute, on the own folder and inherited inside it.
+        let mut on_folder = base.to_vec();
+        on_folder.push(ace(true, false, READ_EXECUTE, OWN));
+        assert_eq!(judge_package_aces(Some(&on_folder), Some((OWN, true))), Ok(()));
+        let inside = [ace(true, true, READ_EXECUTE, OWN)];
+        assert_eq!(judge_package_aces(Some(&inside), Some((OWN, false))), Ok(()));
+        // ALL APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES refuse, in the own folder too.
+        for sid in ["S-1-15-2-1", "S-1-15-2-2"] {
+            assert!(judge_package_aces(Some(&[ace(true, true, 0x1200A9, sid)]), None).is_err());
+            assert!(judge_package_aces(Some(&[ace(true, false, 0x1200A9, sid)]), Some((OWN, true))).is_err());
+        }
+        // The own SID outside its folder: on its `.conf`, the tree's root, another folder.
+        assert!(judge_package_aces(Some(&[ace(true, false, READ_EXECUTE, OWN)]), None).is_err());
+        // Another backend's SID on this backend's folder.
+        assert!(judge_package_aces(Some(&[ace(true, false, READ_EXECUTE, OTHER)]), Some((OWN, true))).is_err());
+        // The own SID with any write bit, or with an unmapped generic right.
+        for extra in [0x2, 0x4, 0x10000, 0x40000, 0x80000, 0x4000_0000, 0x1000_0000] {
+            assert!(judge_package_aces(Some(&[ace(true, false, READ_EXECUTE | extra, OWN)]), Some((OWN, true))).is_err());
+        }
+        // An explicit grant set on an object inside the folder is not one inherited from it.
+        assert!(judge_package_aces(Some(&[ace(true, false, READ_EXECUTE, OWN)]), Some((OWN, false))).is_err());
+        // A deny naming a package, a capability SID, and a null DACL.
+        assert!(judge_package_aces(Some(&[ace(false, false, 0x2, OWN)]), Some((OWN, true))).is_err());
+        assert!(judge_package_aces(Some(&[ace(true, false, 0x1200A9, "S-1-15-3-1")]), None).is_err());
+        assert!(judge_package_aces(None, Some((OWN, true))).is_err());
+    }
+
+    #[test]
+    fn the_rule_places_each_object() {
+        let root = Path::new(r"C:\x");
+        let rule = TreeRule { root: root.into(), contained: vec![("tool".into(), OWN.into())] };
+        assert_eq!(rule.own(&root.join(r"backends\tool")), Some((OWN, true)));
+        assert_eq!(rule.own(&root.join(r"backends\Tool\lib\a.js")), Some((OWN, false)));
+        assert_eq!(rule.own(&root.join(r"backends\tool.conf")), None);
+        assert_eq!(rule.own(&root.join(r"backends\tool.json")), None);
+        assert_eq!(rule.own(&root.join(r"backends\other\x")), None);
+        assert_eq!(rule.own(&root.join("backends")), None);
+        assert_eq!(rule.own(&root.join("relay.exe")), None);
+        assert_eq!(rule.own(root), None);
+    }
+
+    /// A scratch program tree as the install makes it, with the unelevated user as owner: a protected root, `backends\`
+    /// inheriting, and `backends\tool\` born with its own package's read and execute, as `install::program_dir_sddl`
+    /// writes it, holding a file and a folder.
+    fn scratch_tree(tag: &str, mask: u32) -> (PathBuf, String, String) {
+        let root = std::env::temp_dir().join(format!("ibb-tree-rule-{tag}-{}", std::process::id()));
+        let probe = std::env::temp_dir().join(format!("ibb-tree-owner-{tag}-{}", std::process::id()));
+        fs::create_dir(&probe).unwrap();
+        let user = read_security(&probe, true).unwrap().owner;
+        fs::remove_dir(&probe).unwrap();
+        let root_sddl = format!("O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})");
+        crate::tree::create_dir_with(&root, &root_sddl).unwrap();
+        crate::tree::create_dir_with(&root.join("backends"), &format!("O:{user}")).unwrap();
+        let own = derive_sid(&profile_name("tool").unwrap()).unwrap().to_string_form().unwrap();
+        let tool = root.join(r"backends\tool");
+        let dacl = crate::install::granting_dacl(&root_sddl, &own).replace(&format!("0x{READ_EXECUTE:x}"), &format!("0x{mask:x}"));
+        crate::tree::create_dir_with(&tool, &format!("O:{user}{dacl}")).unwrap();
+        // The folder keeps what its parent passes down: the user still writes inside it.
+        fs::write(tool.join("a.js"), "a").unwrap();
+        fs::create_dir(tool.join("lib")).unwrap();
+        fs::write(tool.join(r"lib\b.js"), "b").unwrap();
+        fs::write(root.join(r"backends\tool.conf"), "c").unwrap();
+        (root, user, own)
+    }
+
+    #[test]
+    fn the_rule_judges_a_real_tree() {
+        // Control (arm 5): the own package reads its own folder, inherited by everything inside.
+        let (root, user, own) = scratch_tree("control", READ_EXECUTE);
+        let rule = TreeRule::new(&root, &["tool"]).unwrap();
+        assert_eq!(rule.verify(), Ok(()));
+        let inside = read_security(&root.join(r"backends\tool\lib\b.js"), false).unwrap().aces.unwrap();
+        assert!(inside.iter().any(|a| a.sid == own && a.inherited), "{inside:?}");
+        // Arm 1: ALL APPLICATION PACKAGES on `backends\`.
+        crate::tree::create_dir_with(&root.join(r"backends\aap"), &format!("O:{user}D:(A;OICI;0x1200a9;;;AC)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;{user})")).unwrap();
+        let e = rule.verify().unwrap_err();
+        assert!(e.contains("S-1-15-2-1"), "{e}");
+        fs::remove_dir(root.join(r"backends\aap")).unwrap();
+        // Arm 2: the own package on its `.json`, beside the folder.
+        let json = root.join(r"backends\tool.json");
+        crate::tree::create_file_with(&json, &format!("O:{user}D:(A;;0x1200a9;;;{own})(A;ID;FA;;;SY)(A;ID;FA;;;{user})"), b"{}").unwrap();
+        let e = rule.verify().unwrap_err();
+        assert!(e.contains("tool.json") && e.contains(&own), "{e}");
+        fs::remove_file(&json).unwrap();
+        // Arm 3: another contained backend's package on this backend's folder.
+        let two = TreeRule::new(&root, &["tool", "other"]).unwrap();
+        let other = two.contained[1].1.clone();
+        crate::tree::create_dir_with(&root.join(r"backends\tool\x"), &format!("O:{user}D:(A;OICI;0x1200a9;;;{other})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;{user})")).unwrap();
+        assert!(two.verify().unwrap_err().contains(&other));
+        fs::remove_dir(root.join(r"backends\tool\x")).unwrap();
+        assert_eq!(rule.verify(), Ok(()));
+        fs::remove_dir_all(&root).unwrap();
+        // Arm 4: the own package on its own folder with a write bit.
+        let (root, _, _) = scratch_tree("write", 0x1201bf);
+        let e = TreeRule::new(&root, &["tool"]).unwrap().verify().unwrap_err();
+        assert!(e.contains("0x001201bf"), "{e}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_derived_sid_is_the_profile_sid() {
+        let name = "ibb-contain-test-derive";
+        let created = ensure_profile(name).unwrap().to_string_form().unwrap();
+        delete_profile(name).unwrap();
+        assert_eq!(derive_sid(name).unwrap().to_string_form().unwrap(), created);
     }
 
     #[test]

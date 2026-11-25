@@ -138,6 +138,41 @@ pub const INSTALL_TREE_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;O
 /// builds it from the parent's inheritable ACEs.
 pub const INHERITING_SDDL: &str = "O:BA";
 
+/// The descriptor a folder of the program tree is born with. `rel` is the folder relative to the root, and `files` the
+/// files being placed with it, relative to the same root. A contained backend's own folder, `backends\<b>` or
+/// `pending\<b>` beside a `.conf` marked `isolation = lpac`, inherits like every other folder and adds one grant: read
+/// and execute for that backend's package, passed to everything inside. The service's start-time check accepts no
+/// other package ACE in the tree (`contain::TreeRule`).
+fn program_dir_sddl(root: &Path, rel: &Path, files: &[(PathBuf, Vec<u8>)]) -> Result<String, String> {
+    let parts: Vec<_> = rel.components().collect();
+    let top = parts.first().map(|p| p.as_os_str());
+    if parts.len() != 2 || !top.is_some_and(|t| t.eq_ignore_ascii_case("backends") || t.eq_ignore_ascii_case(PENDING)) {
+        return Ok(INHERITING_SDDL.into());
+    }
+    let backend = parts[1].as_os_str().to_string_lossy().into_owned();
+    let conf = rel.with_file_name(format!("{backend}.conf"));
+    let Some((_, bytes)) = files.iter().find(|(p, _)| p.as_path() == conf.as_path()) else {
+        return Ok(INHERITING_SDDL.into());
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| format!("{}: is not UTF-8", conf.display()))?;
+    if config::kind_of(text).map_err(|e| format!("{}: {e}", conf.display()))?.is_some() {
+        return Ok(INHERITING_SDDL.into());
+    }
+    if !parse_backend(text, root).map_err(|e| format!("{}: {e}", conf.display()))?.contained {
+        return Ok(INHERITING_SDDL.into());
+    }
+    let sid = crate::contain::derive_sid(&crate::contain::profile_name(&backend)?)?.to_string_form()?;
+    Ok(format!("O:BA{}", granting_dacl(INSTALL_TREE_SDDL, &sid)))
+}
+
+/// The DACL of a folder under a parent whose descriptor is `parent` (a protected DACL of inheritable ACEs only): the
+/// package's read and execute as its own ACE, then the parent's ACEs marked inherited. A folder born with a DACL of its
+/// own takes nothing from its parent (measured), so the inherited ACEs are written out.
+pub fn granting_dacl(parent: &str, package: &str) -> String {
+    let aces = parent.split_once("D:P").map(|(_, a)| a).unwrap_or_default().replace(";OICI;", ";OICIID;");
+    format!("D:(A;OICI;0x{:x};;;{package}){aces}", crate::contain::READ_EXECUTE)
+}
+
 /// The state tree: owned by Administrators, not inheriting; SYSTEM and Administrators full, the service account
 /// modify (read, write, execute, delete), and what the service creates owned by the service.
 pub fn state_tree_sddl(service_sid: &str) -> String {
@@ -894,7 +929,8 @@ fn install_steps(
         for part in rel.parent().into_iter().flat_map(Path::components) {
             dir.push(part);
             if !exists(&dir) {
-                tree::create_dir_with(&dir, INHERITING_SDDL)?;
+                let sddl = program_dir_sddl(root, dir.strip_prefix(root).unwrap_or(&dir), files)?;
+                tree::create_dir_with(&dir, &sddl)?;
             }
         }
         if is_params(rel) {
@@ -1234,7 +1270,8 @@ fn add_to_pending(
             for part in rel.parent().into_iter().flat_map(Path::components) {
                 dir.push(part);
                 if !exists(&dir) {
-                    tree::create_dir_with(&dir, INHERITING_SDDL)?;
+                    let sddl = program_dir_sddl(&root, dir.strip_prefix(&root).unwrap_or(&dir), &mine)?;
+                    tree::create_dir_with(&dir, &sddl)?;
                 }
             }
             if rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) && rel.parent() == Some(Path::new(PENDING)) {
@@ -2017,6 +2054,32 @@ mod tests {
 
     const H: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
+    #[test]
+    fn only_a_contained_backends_own_folder_is_born_with_its_package_grant() {
+        let root = Path::new(r"C:\Program Files\identity-boundary-broker");
+        let conf = |contained: bool| {
+            let mut t = format!("program = {}\\backends\\tool\\tool.exe\n", root.display());
+            if contained {
+                t.push_str("isolation = lpac\n");
+            }
+            t.into_bytes()
+        };
+        let sid = crate::contain::derive_sid("ibb.tool").unwrap().to_string_form().unwrap();
+        let grant = format!("O:BAD:(A;OICI;0x1200a9;;;{sid})(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FRFX;;;BU)");
+        for top in ["backends", PENDING] {
+            let files = vec![(Path::new(top).join("tool.conf"), conf(true))];
+            assert_eq!(program_dir_sddl(root, &Path::new(top).join("tool"), &files).unwrap(), grant);
+            // A folder inside the backend's folder inherits the grant; it carries none of its own.
+            assert_eq!(program_dir_sddl(root, &Path::new(top).join(r"tool\lib"), &files).unwrap(), INHERITING_SDDL);
+            let plain = vec![(Path::new(top).join("tool.conf"), conf(false))];
+            assert_eq!(program_dir_sddl(root, &Path::new(top).join("tool"), &plain).unwrap(), INHERITING_SDDL);
+        }
+        // Without its `.conf` among the files, or for any other folder, nothing is granted.
+        assert_eq!(program_dir_sddl(root, Path::new(r"backends\tool"), &[]).unwrap(), INHERITING_SDDL);
+        let files = vec![(PathBuf::from(r"backends\tool.conf"), conf(true))];
+        assert_eq!(program_dir_sddl(root, Path::new(r"other\tool"), &files).unwrap(), INHERITING_SDDL);
+    }
+
     fn f(p: &str, b: &[u8]) -> (PathBuf, Vec<u8>) {
         (PathBuf::from(p), b.to_vec())
     }
@@ -2749,7 +2812,7 @@ mod tests {
     #[test]
     fn the_install_tree_shape_passes_and_a_user_writer_does_not() {
         use crate::acl::{Ace, ADMINISTRATORS, SYSTEM};
-        let a = |sid: &str, mask| Ace { allows: true, inherit_only: false, mask, sid: sid.into() };
+        let a = |sid: &str, mask| Ace { allows: true, inherit_only: false, inherited: false, mask, sid: sid.into() };
         let tree = [a(SYSTEM, 0x1f01ff), a(ADMINISTRATORS, 0x1f01ff), a("S-1-5-32-545", 0x1200a9)];
         assert_eq!(judge_writers(ADMINISTRATORS, Some(&tree), FILE_CHANGING), Ok(()));
         // C:\'s grant to Authenticated Users: create folders, which is FILE_APPEND_DATA's bit on a directory.
@@ -2800,7 +2863,7 @@ mod tests {
     #[test]
     fn an_ancestor_someone_else_can_rename_under_is_refused() {
         use crate::acl::{Ace, ADMINISTRATORS, SYSTEM, TRUSTED_INSTALLER};
-        let a = |sid: &str, mask| Ace { allows: true, inherit_only: false, mask, sid: sid.into() };
+        let a = |sid: &str, mask| Ace { allows: true, inherit_only: false, inherited: false, mask, sid: sid.into() };
         // A user's profile folder: owned by the user, who holds full control.
         let user = "S-1-5-21-1-2-3-1001";
         assert!(judge_writers(user, Some(&[a(SYSTEM, 0x1f01ff), a(user, 0x1f01ff)]), ANCESTOR_CHANGING).is_err());

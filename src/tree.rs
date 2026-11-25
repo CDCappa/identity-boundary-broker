@@ -284,7 +284,7 @@ mod tests {
     }
 
     fn allow(sid: &str) -> Ace {
-        Ace { allows: true, inherit_only: false, mask: 0x1f01ff, sid: sid.into() }
+        Ace { allows: true, inherit_only: false, inherited: false, mask: 0x1f01ff, sid: sid.into() }
     }
 
     #[test]
@@ -306,7 +306,7 @@ mod tests {
         for sid in ["S-1-5-32-545", "S-1-5-11", "S-1-1-0", "S-1-5-21-1-2-3-1001"] {
             assert!(judge(ADMINISTRATORS, Some(&[allow(SYSTEM), allow(sid)]), SERVICE).is_err(), "{sid}");
         }
-        let deny = Ace { allows: false, inherit_only: false, mask: 0x1f01ff, sid: "S-1-1-0".into() };
+        let deny = Ace { allows: false, inherit_only: false, inherited: false, mask: 0x1f01ff, sid: "S-1-1-0".into() };
         assert_eq!(judge(ADMINISTRATORS, Some(&[allow(SYSTEM), deny]), SERVICE), Ok(()));
     }
 

@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{GetLastError, GENERIC_ALL, GENERIC_WRITE};
-use windows_sys::Win32::Security::{GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, INHERIT_ONLY_ACE};
+use windows_sys::Win32::Security::{GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, INHERITED_ACE, INHERIT_ONLY_ACE};
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 
 use crate::sid_ptr_to_string;
@@ -18,11 +18,13 @@ pub const CREATOR_OWNER: &str = "S-1-3-0";
 pub const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
 /// One ACE: whether it allows (as opposed to denies), whether it only passes to children (and so does not apply to the
-/// object that holds it), its access mask and the SID it names.
+/// object that holds it), whether the object holds it because it inherited it from a folder above, its access mask
+/// and the SID it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ace {
     pub allows: bool,
     pub inherit_only: bool,
+    pub inherited: bool,
     pub mask: u32,
     pub sid: String,
 }
@@ -53,6 +55,7 @@ pub unsafe fn read_acl(dacl: *const ACL) -> Result<Option<Vec<Ace>>, String> {
         list.push(Ace {
             allows: kind == ACCESS_ALLOWED_ACE_TYPE,
             inherit_only: u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
+            inherited: u32::from(header.AceFlags) & INHERITED_ACE != 0,
             mask: a.Mask,
             sid: sid_ptr_to_string(sid),
         });
@@ -86,7 +89,7 @@ mod tests {
     const USERS: &str = "S-1-5-32-545";
 
     fn allow(sid: &str, mask: u32) -> Ace {
-        Ace { allows: true, inherit_only: false, mask, sid: sid.into() }
+        Ace { allows: true, inherit_only: false, inherited: false, mask, sid: sid.into() }
     }
 
     #[test]
@@ -98,7 +101,7 @@ mod tests {
         // An unmapped generic right is a write too.
         assert!(judge_writers(SYSTEM, Some(&[allow(USERS, GENERIC_WRITE)]), 0x2).is_err());
         // A deny carrying the right is not a grant.
-        let deny = Ace { allows: false, inherit_only: false, mask: 0x2, sid: USERS.into() };
+        let deny = Ace { allows: false, inherit_only: false, inherited: false, mask: 0x2, sid: USERS.into() };
         assert_eq!(judge_writers(SYSTEM, Some(&[deny]), 0x2), Ok(()));
     }
 
@@ -106,7 +109,7 @@ mod tests {
     fn an_admin_made_folder_under_program_files_passes() {
         // The ACEs of a folder an elevated `mkdir` makes under `C:\Program Files` on Windows 11: TrustedInstaller
         // full control, and inherit-only grants (CREATOR OWNER among them) that apply only to children.
-        let io = |sid: &str, mask| Ace { allows: true, inherit_only: true, mask, sid: sid.into() };
+        let io = |sid: &str, mask| Ace { allows: true, inherit_only: true, inherited: false, mask, sid: sid.into() };
         let aces = [
             allow(TRUSTED_INSTALLER, 0x1f01ff),
             io(TRUSTED_INSTALLER, GENERIC_ALL),

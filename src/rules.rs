@@ -127,7 +127,7 @@ mod tests {
     const USER: &str = "S-1-5-21-1-2-3-1001";
 
     fn allow(sid: &str, mask: u32) -> Ace {
-        Ace { allows: true, inherit_only: false, mask, sid: sid.into() }
+        Ace { allows: true, inherit_only: false, inherited: false, mask, sid: sid.into() }
     }
 
     fn sec(owner: &str, aces: Vec<Ace>, protected: bool) -> Security {

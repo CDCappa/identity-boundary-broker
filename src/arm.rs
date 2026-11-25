@@ -503,7 +503,7 @@ mod tests {
     const CLIENT: &str = "S-1-5-21-1-2-3-1001";
 
     fn ace(sid: &str, mask: u32) -> Ace {
-        Ace { allows: true, inherit_only: false, mask, sid: sid.into() }
+        Ace { allows: true, inherit_only: false, inherited: false, mask, sid: sid.into() }
     }
 
     #[test]
@@ -519,7 +519,7 @@ mod tests {
         assert!(judge_arm_dir(ADMINISTRATORS, Some(&client), true, SERVICE).unwrap_err().contains(CLIENT));
         assert!(judge_arm_dir(ADMINISTRATORS, None, true, SERVICE).is_err());
         // An inherit-only grant is what a new arm file gets, so it is judged too.
-        let io = Ace { allows: true, inherit_only: true, mask: SERVICE_MODIFY, sid: SERVICE.into() };
+        let io = Ace { allows: true, inherit_only: true, inherited: false, mask: SERVICE_MODIFY, sid: SERVICE.into() };
         assert!(judge_arm_dir(ADMINISTRATORS, Some(&[io]), true, SERVICE).is_err());
     }
 
@@ -545,10 +545,10 @@ mod tests {
         assert_eq!(service_dacl_sddl(&with, CLIENT, true).unwrap(), granted);
         assert_eq!(service_dacl_sddl(&with, CLIENT, false).unwrap(), service_dacl_sddl(&base, CLIENT, false).unwrap());
         // A deny is kept as a deny; any other grant to the client, or an inherit-only ACE, is refused.
-        let deny = Ace { allows: false, inherit_only: false, mask: 0x20, sid: CLIENT.into() };
+        let deny = Ace { allows: false, inherit_only: false, inherited: false, mask: 0x20, sid: CLIENT.into() };
         assert!(service_dacl_sddl(&[deny], CLIENT, true).unwrap().starts_with(&format!("D:(D;;0x20;;;{CLIENT})")));
         assert!(service_dacl_sddl(&[ace(CLIENT, 0x10)], CLIENT, true).is_err());
-        let io = Ace { allows: true, inherit_only: true, mask: 0x1, sid: SYSTEM.into() };
+        let io = Ace { allows: true, inherit_only: true, inherited: false, mask: 0x1, sid: SYSTEM.into() };
         assert!(service_dacl_sddl(&[io], CLIENT, true).is_err());
     }
 
