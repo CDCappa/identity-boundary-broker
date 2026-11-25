@@ -4,9 +4,9 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use identity_boundary_broker::digest::to_hex;
+use identity_boundary_broker::digest::{parse_sha256, to_hex};
 use identity_boundary_broker::{
-    account_sid, install, is_user_account, prepare, setup, sid_to_string, token_is_elevated, token_user_sid, NAME,
+    account_sid, config, install, is_user_account, prepare, setup, sid_to_string, token_is_elevated, token_user_sid, NAME,
 };
 use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
@@ -32,10 +32,12 @@ fn main() -> ExitCode {
         ["--add"] => list_packages(),
         ["--add", backend] => add(backend),
         ["--prepare", rest @ ..] => prepare(rest),
+        ["--add-unreviewed", folder, "--manifest-sha256", digest] => add_unreviewed(folder, digest),
         _ => {
             eprintln!("usage: ibb-setup [--uninstall | --add [<backend>]]   (in an administrator's console, from the extracted release)");
             eprintln!("       ibb-setup --prepare <npm:<name>@<version> | pypi:<name>==<version>> --backend <name> --key-var <VAR> [--entry <name>]");
             eprintln!("                 (in an ordinary console, NOT as administrator)");
+            eprintln!("       ibb-setup --add-unreviewed <package folder> --manifest-sha256 <digest>   (as administrator)");
             return ExitCode::from(2);
         }
     };
@@ -221,20 +223,59 @@ fn add(backend: &str) -> Result<(), String> {
 /// the broker does not hold yet, then adds and enables it. A key lives only in this process's memory until it is written
 /// into `secrets\incoming\`, and is cleared right after.
 fn add_package(package: &setup::Package) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this executable ({e})"))?;
+    let source = exe.parent().ok_or("this executable has no parent folder")?.to_path_buf();
+    let (text, files) = setup::package_release(&source, package, BROKER_SHA256)?;
+    add_staged(package, &text, files, |rel| source.join(rel), false)
+}
+
+/// `ibb-setup --add-unreviewed <folder> --manifest-sha256 <digest>`: a package `--prepare` built, added behind the
+/// digest the administrator pastes. It must be contained, and it may not carry the name of a reviewed package.
+fn add_unreviewed(folder: &str, digest: &str) -> Result<(), String> {
+    setup::require_console_input()?;
+    setup::parse_release(MANIFEST, BROKER_SHA256)?;
+    require_elevated()?;
+    let digest = parse_sha256(digest).ok_or("--manifest-sha256 is not 64 hexadecimal digits")?;
+    let folder = std::path::PathBuf::from(folder);
+    let (text, package) = setup::read_unreviewed_package(&folder, digest)?;
+    if packages_named(&package.backend)? {
+        return Err(format!("{} is the name of a server this release reviewed; add it with ibb-setup --add {}", package.backend, package.backend));
+    }
+    let files = setup::unreviewed_files(&text, &package, BROKER_SHA256)?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this executable ({e})"))?;
+    let release = exe.parent().ok_or("this executable has no parent folder")?.to_path_buf();
+    let prefix = std::path::Path::new(setup::PACKAGES).join(&package.backend);
+    println!("Adding {}, a server outside this release's reviewed list. It runs contained.", package.backend);
+    add_staged(&package, &text, files, |rel| match rel.strip_prefix(&prefix) {
+        Ok(inside) => folder.join(inside),
+        Err(_) => release.join(rel),
+    }, true)
+}
+
+/// Stages `files` (each read from where `from` says) with `broker.exe`, verifies every copy, asks for each secret the
+/// conf names that the broker does not hold yet, then adds and enables the backend. With `contained`, the STAGED conf
+/// must carry `isolation = lpac`, or nothing is added.
+fn add_staged(
+    package: &setup::Package,
+    text: &str,
+    files: Vec<([u8; 32], std::path::PathBuf)>,
+    from: impl Fn(&std::path::Path) -> std::path::PathBuf,
+    contained: bool,
+) -> Result<(), String> {
     setup::require_console_input()?;
     let (root, state) = install::roots()?;
     if std::fs::symlink_metadata(&root).is_err() {
         return Err("the broker is not installed; run ibb-setup first".into());
     }
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this executable ({e})"))?;
-    let source = exe.parent().ok_or("this executable has no parent folder")?;
-    let (text, files) = setup::package_release(source, package, BROKER_SHA256)?;
-    let staged = setup::Release { manifest: &text, manifest_sha256: package.manifest_sha256, files };
+    let staged = setup::Release { manifest: text, manifest_sha256: package.manifest_sha256, files };
     let stage = setup::stage_dir()?;
     setup::clear_stale_stage(&stage)?;
-    let outcome = setup::stage_release(source, &stage, setup::STAGE_SDDL, &staged).and_then(|()| {
+    let outcome = setup::stage_mapped(&stage, setup::STAGE_SDDL, &staged, from).and_then(|()| {
         let conf = stage.join(setup::PACKAGES).join(&package.backend).join("backends").join(format!("{}.conf", package.backend));
         let conf_text = std::fs::read_to_string(&conf).map_err(|e| format!("{}: {e}", conf.display()))?;
+        if contained && !config::parse_backend(&conf_text, &root)?.contained {
+            return Err(format!("{}'s conf is not isolation = lpac; a server outside the reviewed list is added contained or not at all", package.backend));
+        }
         let stores = install::conf_stores(&conf_text, &root)?;
         let missing = install::missing_secrets(&stores, &state.join("secrets"));
         let mut keys: Vec<(String, Vec<u8>)> = Vec::new();

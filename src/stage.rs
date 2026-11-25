@@ -336,7 +336,9 @@ pub fn stage(
     };
     let log = out.join("pip.log");
     let mut pip = Command::new(&python);
-    pip.args(["-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input", "install",
+    // `-B`: pip's own modules are imported from the target's site-packages, and without it their bytecode, which
+    // carries a timestamp, would land in the tree and change its digest from one stage to the next.
+    pip.args(["-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input", "install",
               "--index-url", PYPI_INDEX,
               "--only-binary=:all:", "--require-hashes", "--no-deps", "--no-compile", "--no-cache-dir",
               "--no-warn-script-location", "--log"]).arg(&log);

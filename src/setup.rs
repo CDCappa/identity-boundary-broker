@@ -175,9 +175,14 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Creates `stage`, born with `sddl`, copies every file of `release` from `source` into it with the manifest, and then
 /// verifies the copies (`verify_stage`). Subfolders inherit the stage's descriptor.
 pub fn stage_release(source: &Path, stage: &Path, sddl: &str, release: &Release) -> Result<(), String> {
+    stage_mapped(stage, sddl, release, |rel| source.join(rel))
+}
+
+/// `stage_release` with each file read from where `from` says, so one stage can take files from two folders.
+pub fn stage_mapped(stage: &Path, sddl: &str, release: &Release, from: impl Fn(&Path) -> PathBuf) -> Result<(), String> {
     tree::create_dir_with(stage, sddl)?;
     for (_, rel) in &release.files {
-        let from = source.join(rel);
+        let from = from(rel);
         let bytes = fs::read(&from).map_err(|e| format!("{}: {e} (is the whole release extracted here?)", from.display()))?;
         let to = stage.join(rel);
         if let Some(parent) = to.parent() {
@@ -376,6 +381,44 @@ pub fn package_release(source: &Path, package: &Package, broker_sha256: &str) ->
     Ok((text, files))
 }
 
+/// A package `ibb-setup --prepare` built, read from the folder the administrator names: its manifest, which must hash
+/// to the digest the administrator pasted, and the one backend it names. The text is read once; the stage copies every
+/// file it names and checks each copy against it.
+pub fn read_unreviewed_package(folder: &Path, digest: [u8; 32]) -> Result<(String, Package), String> {
+    let path = folder.join(MANIFEST);
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if sha256(&bytes)? != digest {
+        return Err(format!("{}: does not hash to the digest given; the package changed after it was prepared, or the \
+                            digest is not the one --prepare printed", path.display()));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8", path.display()))?;
+    let confs: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.split_once("  ").map(|(_, p)| p.replace('/', "\\")))
+        .filter_map(|p| {
+            let (dir, rest) = p.split_once('\\')?;
+            (dir.eq_ignore_ascii_case("backends") && !rest.contains('\\')).then(|| rest.strip_suffix(".conf").map(str::to_string))?
+        })
+        .collect();
+    let [backend] = confs.as_slice() else {
+        return Err(format!("{}: a package names exactly one backends\\<name>.conf, this one names {}", path.display(), confs.len()));
+    };
+    install::parse_package_manifest(&text, backend)?;
+    Ok((text.clone(), Package { backend: backend.clone(), manifest_sha256: digest }))
+}
+
+/// The files of an unreviewed package's stage, relative to the stage: `broker.exe`, then the package's manifest and
+/// every file it names under `packages\<backend>\`, the layout `run_staged_add_package` reads.
+pub fn unreviewed_files(text: &str, package: &Package, broker_sha256: &str) -> Result<Vec<([u8; 32], PathBuf)>, String> {
+    let broker = parse_sha256(broker_sha256.trim()).ok_or("the release's broker.exe digest is not 64 hexadecimal digits")?;
+    let dir = Path::new(PACKAGES).join(&package.backend);
+    let mut files = vec![(broker, PathBuf::from(BROKER)), (package.manifest_sha256, dir.join(MANIFEST))];
+    for (hash, entry) in install::parse_package_manifest(text, &package.backend)? {
+        files.push((hash, dir.join(entry.relative())));
+    }
+    Ok(files)
+}
+
 /// Refuses unless standard input is a console. The key prompt reads the console itself, and a key that arrives
 /// through a pipe, a script or a redirected file has already passed through something that may keep it.
 pub fn require_console_input() -> Result<(), String> {
@@ -515,6 +558,34 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ibb-setup-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn an_unreviewed_package_is_read_only_at_its_digest_and_names_one_backend() {
+        let dir = scratch("unreviewed");
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!("{H}  backends\\srv.conf\n{H}  backends\\srv\\node.exe\n");
+        fs::write(dir.join(MANIFEST), &text).unwrap();
+        let digest = sha256(text.as_bytes()).unwrap();
+        let (read, package) = read_unreviewed_package(&dir, digest).unwrap();
+        assert_eq!((read.as_str(), package.backend.as_str()), (text.as_str(), "srv"));
+        let files = unreviewed_files(&read, &package, H).unwrap();
+        let rels: Vec<String> = files.iter().map(|(_, p)| p.display().to_string()).collect();
+        assert_eq!(rels, ["broker.exe", r"packages\srv\SHA256SUMS", r"packages\srv\backends\srv.conf", r"packages\srv\backends\srv\node.exe"]);
+
+        // Another digest: refused, whatever the folder holds.
+        assert!(read_unreviewed_package(&dir, [0u8; 32]).unwrap_err().contains("does not hash"));
+        // Two confs, or none: refused.
+        for bad in [format!("{H}  backends\\a.conf\n{H}  backends\\b.conf\n"), format!("{H}  backends\\a\\x.js\n")] {
+            fs::write(dir.join(MANIFEST), &bad).unwrap();
+            let e = read_unreviewed_package(&dir, sha256(bad.as_bytes()).unwrap()).unwrap_err();
+            assert!(e.contains("exactly one"), "{e}");
+        }
+        // A path outside its own backend: refused by the package allowlist.
+        let bad = format!("{H}  backends\\a.conf\n{H}  relay.exe\n");
+        fs::write(dir.join(MANIFEST), &bad).unwrap();
+        assert!(read_unreviewed_package(&dir, sha256(bad.as_bytes()).unwrap()).unwrap_err().contains("outside the package"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Unelevated, the owner a test may set is its own user, so the stage's descriptor names that SID.

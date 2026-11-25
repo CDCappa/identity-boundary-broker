@@ -445,7 +445,7 @@ pub fn prepare(release: &Path, runtimes: &[Runtime], request: &Request) -> Resul
         Source::Pypi { name, version } => {
             let report = scratch.join("pip-report.json");
             let mut pip = Command::new(&python);
-            pip.args(["-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input", "install",
+            pip.args(["-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input", "install",
                       "--dry-run", "--ignore-installed", "--only-binary=:all:", "--no-cache-dir", "--index-url", PYPI_INDEX,
                       "--report"]).arg(&report).arg(format!("{name}=={version}"));
             run(pip, &env, &scratch, "pip install --dry-run")?;
