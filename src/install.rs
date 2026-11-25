@@ -73,6 +73,10 @@ use crate::{
 
 pub const MANIFEST: &str = "SHA256SUMS";
 pub const RELAY: &str = "relay.exe";
+/// The release's reviewed packages, `<package manifest SHA-256>  <backend>` per line, the list `ibb-setup` embeds. The
+/// install copies it into the admin-only install tree, where `backend add --package` reads it: only a package on it may
+/// run outside an AppContainer.
+pub const REVIEWED_PACKAGES: &str = "reviewed-packages.txt";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What an unprivileged principal must never hold on the install tree or a file in it: any right that writes,
@@ -183,6 +187,8 @@ pub fn state_tree_sddl(service_sid: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     Relay,
+    /// `reviewed-packages.txt` (`REVIEWED_PACKAGES`), optional.
+    ReviewedPackages,
     /// `backends\<backend>.conf`.
     Backend(String),
     /// `backends\<backend>.json`: a parameter file the backend's own program reads; it lands born protected.
@@ -196,6 +202,7 @@ impl Entry {
     pub fn relative(&self) -> PathBuf {
         match self {
             Entry::Relay => PathBuf::from(RELAY),
+            Entry::ReviewedPackages => PathBuf::from(REVIEWED_PACKAGES),
             Entry::Backend(name) => Path::new("backends").join(format!("{name}.conf")),
             Entry::BackendParams(name) => Path::new("backends").join(format!("{name}.json")),
             Entry::BackendFile { backend, path } => Path::new("backends").join(backend).join(path),
@@ -222,6 +229,9 @@ pub fn is_plain_component(c: &str) -> bool {
 fn parse_entry(path: &str) -> Option<Entry> {
     if path.eq_ignore_ascii_case(RELAY) {
         return Some(Entry::Relay);
+    }
+    if path.eq_ignore_ascii_case(REVIEWED_PACKAGES) {
+        return Some(Entry::ReviewedPackages);
     }
     let (dir, rest) = path.split_once('\\')?;
     if !dir.eq_ignore_ascii_case("backends") {
@@ -267,7 +277,7 @@ pub fn parse_package_manifest(text: &str, backend: &str) -> Result<Vec<([u8; 32]
     for (_, e) in &out {
         let own = match e {
             Entry::Backend(n) | Entry::BackendParams(n) | Entry::BackendFile { backend: n, .. } => n == backend,
-            Entry::Relay => false,
+            Entry::Relay | Entry::ReviewedPackages => false,
         };
         if !own {
             return Err(format!(
@@ -310,8 +320,8 @@ fn parse_manifest_lines(text: &str) -> Result<Vec<([u8; 32], Entry)>, String> {
         let hash = parse_sha256(hash).ok_or(format!("line {n}: not a SHA-256 digest"))?;
         let path = path.replace('/', "\\");
         let entry = parse_entry(&path).ok_or(format!(
-            "line {n}: `{path}` is none of {RELAY}, backends\\<backend>.conf, backends\\<backend>.json and \
-             backends\\<backend>\\<path>"
+            "line {n}: `{path}` is none of {RELAY}, {REVIEWED_PACKAGES}, backends\\<backend>.conf, \
+             backends\\<backend>.json and backends\\<backend>\\<path>"
         ))?;
         if !seen.insert(entry.relative().to_string_lossy().to_ascii_lowercase()) {
             return Err(format!("line {n}: `{path}` is named twice"));
@@ -342,9 +352,13 @@ fn files_under(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), St
     Ok(())
 }
 
-/// The manifest for `dir`: the relay and everything under `backends\`, in a stable order.
+/// The manifest for `dir`: the relay, the reviewed package list when the release has one, and everything under
+/// `backends\`, in a stable order.
 pub fn write_manifest(dir: &Path) -> Result<String, String> {
     let mut files = vec![PathBuf::from(RELAY)];
+    if exists(&dir.join(REVIEWED_PACKAGES)) {
+        files.push(PathBuf::from(REVIEWED_PACKAGES));
+    }
     let mut under = Vec::new();
     files_under(dir, &dir.join("backends"), &mut under)?;
     under.sort();
@@ -421,6 +435,10 @@ fn checked_files(source: &Path, entries: Vec<([u8; 32], Entry)>, root: &Path) ->
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if sha256(&bytes)? != hash {
             return Err(format!("{}: does not match the manifest", path.display()));
+        }
+        if entry == Entry::ReviewedPackages {
+            let text = std::str::from_utf8(&bytes).map_err(|_| format!("{}: not UTF-8", path.display()))?;
+            crate::setup::parse_packages(text).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         if let Entry::Backend(_) = entry {
             let text = std::str::from_utf8(&bytes).map_err(|_| format!("{}: not UTF-8", path.display()))?;
@@ -1150,10 +1168,45 @@ pub fn backend_add_package(source: &Path, manifest_sha256: &str, backend: &str) 
         .find(|(p, _)| p.as_path() == conf.as_path())
         .and_then(|(_, b)| std::str::from_utf8(b).ok())
         .ok_or(format!("the package's backends\\{backend}.conf is not UTF-8"))?;
+    let list = root.join(REVIEWED_PACKAGES);
+    let reviewed = if exists(&list) {
+        Some(fs::read_to_string(&list).map_err(|e| format!("{}: {e}", list.display()))?)
+    } else {
+        None
+    };
+    unreviewed_must_be_contained(text, &root, manifest_sha256, backend, reviewed.as_deref())?;
     let wanted = conf_stores(text, &root)?;
     let taken = taken_stores(&root, &state)?;
     shared_stores(&wanted, &taken).map_err(|e| format!("{backend}: {e}"))?;
     add_to_pending(&root, &state, &pending, backend, false, mine)
+}
+
+/// A package whose conf does not say `isolation = lpac` is refused unless its manifest digest is on the reviewed list
+/// `reviewed`, the text of `REVIEWED_PACKAGES` in the install tree (`None` when the release has none). That tree only
+/// administrators write, so a same-user agent cannot add a package to the list. A line it hands an administrator to
+/// paste can therefore lock only a contained backend: an uncontained one runs as the service, which reads every secret.
+fn unreviewed_must_be_contained(
+    text: &str,
+    root: &Path,
+    manifest_sha256: &str,
+    backend: &str,
+    reviewed: Option<&str>,
+) -> Result<(), String> {
+    // An ssh-agent conf has no isolation setting, so only the list admits one.
+    if config::kind_of(text)?.is_none() && parse_backend(text, root)?.contained {
+        return Ok(());
+    }
+    let digest = parse_sha256(manifest_sha256).ok_or(format!("`{manifest_sha256}` is not a SHA-256 digest"))?;
+    let list = crate::setup::parse_packages(reviewed.unwrap_or(""))
+        .map_err(|e| format!("{}: {e}", root.join(REVIEWED_PACKAGES).display()))?;
+    if list.iter().any(|p| p.backend == backend && p.manifest_sha256 == digest) {
+        return Ok(());
+    }
+    Err(format!(
+        "{backend}: the package is not on the release's reviewed list ({}), so its conf must say isolation = {}",
+        root.join(REVIEWED_PACKAGES).display(),
+        config::ISOLATION_LPAC
+    ))
 }
 
 /// Who holds a stored name that no serving conf declares: a backend that was removed or discarded leaves its secret in
@@ -2053,6 +2106,49 @@ mod tests {
     use super::*;
 
     const H: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn only_a_reviewed_package_runs_outside_a_container() {
+        let root = Path::new(r"C:\Program Files\identity-boundary-broker");
+        let plain = format!("program = {}\\backends\\tool\\tool.exe\nsecret = TOOL_KEY\n", root.display());
+        let contained = format!("{plain}isolation = lpac\n");
+        let agent = "kind = ssh-agent\nkey = git from GIT_SEED SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU\n";
+        let other = "0".repeat(64);
+        let listed = format!("{H}  tool\n");
+        // A contained conf passes with no list, an empty one, or a list that does not name it.
+        for list in [None, Some(""), Some(listed.as_str())] {
+            assert_eq!(unreviewed_must_be_contained(&contained, root, &other, "tool", list), Ok(()));
+        }
+        // An uncontained conf passes only when its digest is listed for its own name.
+        assert_eq!(unreviewed_must_be_contained(&plain, root, H, "tool", Some(&listed)), Ok(()));
+        assert_eq!(unreviewed_must_be_contained(&plain, root, &H.to_uppercase(), "tool", Some(&listed)), Ok(()));
+        for (digest, backend, list) in [
+            (H, "tool", None),
+            (H, "tool", Some("")),
+            (other.as_str(), "tool", Some(listed.as_str())),
+            (H, "other", Some(listed.as_str())),
+        ] {
+            let e = unreviewed_must_be_contained(&plain, root, digest, backend, list).unwrap_err();
+            assert!(e.contains("reviewed list") && e.contains("isolation = lpac"), "{e}");
+        }
+        // An ssh-agent conf has no isolation setting, so only the list admits it.
+        assert_eq!(config::kind_of(agent).unwrap().as_deref(), Some(config::SSH_AGENT_KIND));
+        assert!(unreviewed_must_be_contained(agent, root, H, "tool", None).is_err());
+        assert_eq!(unreviewed_must_be_contained(agent, root, H, "tool", Some(&listed)), Ok(()));
+        // A list that does not parse refuses rather than reading as empty.
+        assert!(unreviewed_must_be_contained(&plain, root, H, "tool", Some("garbage")).unwrap_err().contains(REVIEWED_PACKAGES));
+    }
+
+    #[test]
+    fn the_reviewed_list_is_a_manifest_entry_of_a_source_only() {
+        let text = format!("{H}  relay.exe\n{H}  reviewed-packages.txt\n{H}  backends/tool.conf\n");
+        let entries: Vec<Entry> = parse_manifest(&text).unwrap().into_iter().map(|(_, e)| e).collect();
+        assert_eq!(entries, [Entry::Relay, Entry::ReviewedPackages, Entry::Backend("tool".into())]);
+        assert_eq!(Entry::ReviewedPackages.relative(), PathBuf::from(REVIEWED_PACKAGES));
+        // A package never carries it: a package changes one backend and nothing else.
+        let package = format!("{H}  backends/tool.conf\n{H}  reviewed-packages.txt\n");
+        assert!(parse_package_manifest(&package, "tool").unwrap_err().contains("outside the package"));
+    }
 
     #[test]
     fn only_a_contained_backends_own_folder_is_born_with_its_package_grant() {

@@ -301,8 +301,11 @@ if ($Packages) {
     $pkgSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $Out "packages\$b\SHA256SUMS")))).ToLowerInvariant()
     $listLines += "$pkgSha  $b"
   }
-  # The list ibb-setup embeds (IBB_RELEASE_PACKAGES); outside backends\, so install never reads it.
+  # The list ibb-setup embeds (IBB_RELEASE_PACKAGES), outside backends\. The same bytes go into the core source as
+  # reviewed-packages.txt, which the manifest names, install copies into the admin-only tree, and `backend add
+  # --package` reads: only a package on it may run outside an AppContainer.
   [IO.File]::WriteAllText((Join-Path $Out 'packages\PACKAGES.txt'), (($listLines + '') -join "`n"), $utf8)
+  [IO.File]::WriteAllText((Join-Path $Out 'reviewed-packages.txt'), (($listLines + '') -join "`n"), $utf8)
   $printed = & $broker manifest $Out 2>&1
   if ($LASTEXITCODE -ne 0) { $printed; throw "broker manifest (nucleo) salio con $LASTEXITCODE" }
   $r = Test-BrokerInstallSource $Out $roots -Copied $copied -Packaged $Packages
