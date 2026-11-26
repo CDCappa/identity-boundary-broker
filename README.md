@@ -147,7 +147,9 @@ The digest you paste guarantees that the administrator adds exactly the files th
   - for node and python, anything before the script in `args`, such as a runtime option;
   - for python, a compiled module built for a different Python version than the release's.
 
-A bundle runs on the release's own Node or Python, never on one from your PATH. For a python server, each `PYTHONPATH`
+A node or python bundle runs on the release's own Node or Python, never on one from your PATH. A `binary` bundle runs
+its own executable. Tests cover how the prepare step turns a `binary` bundle's manifest into the server's
+configuration. No binary MCP server has yet gone the whole way, from the prepare step to a live session. For a python server, each `PYTHONPATH`
 folder is also treated as a site directory, so the `.pth` files in it run. A folder filled by `pip install --target`
 needs this behaviour, because pywin32 adds its own folders to the import path through a `.pth` file. The prepare step removes a signature that `mcpb sign`
 appended, and it does not verify that signature. The digest you paste protects the package, not the signer.
