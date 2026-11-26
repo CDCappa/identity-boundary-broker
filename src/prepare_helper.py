@@ -104,6 +104,23 @@ def relative_plain(rel, what):
     return "\\".join(parts)
 
 
+def stored(root, rel, folder=False):
+    # True when every component of `rel` (plain names joined by `\`) is a name its parent folder LISTS, spelled exactly,
+    # and the last one is a folder or a file as asked. Asking the filesystem whether the path resolves is not enough:
+    # Windows resolves an 8.3 short name (`SERVER~1.JS`) and any change of case, so a conf could name a file the bundle
+    # never stored, and the copy under Program Files may resolve it to another file or to none.
+    import os
+    cur = root
+    for part in rel.split("\\"):
+        try:
+            if part not in os.listdir(cur):
+                return False
+        except OSError:
+            return False
+        cur = os.path.join(cur, part)
+    return os.path.isdir(cur) if folder else os.path.isfile(cur)
+
+
 def npm_bin(app, name, entry):
     meta = load_json(app + "\\node_modules\\" + name.replace("/", "\\") + "\\package.json")
     if meta.get("name") != name:
@@ -121,7 +138,10 @@ def npm_bin(app, name, entry):
         chosen = next(iter(bins.values()))
     else:
         refuse(f"{name} has several bins ({', '.join(sorted(bins))}); name one with --entry")
-    print("bin " + relative_plain(chosen, "the bin"))
+    rel = relative_plain(chosen, "the bin")
+    if not stored(app + "\\node_modules\\" + name.replace("/", "\\"), rel):
+        refuse(f"the bin {rel} is not a file of {name}, spelled as stored")
+    print("bin " + rel)
 
 
 def normalise(n):
@@ -306,9 +326,8 @@ def mcpb_rel(v, root, what, folder=False):
     if not v.startswith(DIRNAME + "/") and not v.startswith(DIRNAME + "\\"):
         refuse(f"{what} {v!r} is not ${{__dirname}}/<path>")
     rel = relative_plain(v[len(DIRNAME) + 1:], what)
-    full = os.path.join(root, rel)
-    if not (os.path.isdir(full) if folder else os.path.isfile(full)):
-        refuse(f"{what} {v!r} names no {'folder' if folder else 'file'} in the bundle")
+    if not stored(root, rel, folder):
+        refuse(f"{what} {v!r} names no {'folder' if folder else 'file'} the bundle stored under that exact name")
     return rel
 
 
@@ -330,8 +349,8 @@ def mcpb_manifest(root, key_var):
     if not isinstance(entry, str):
         refuse("server has no entry_point")
     entry = relative_plain(entry, "server.entry_point")
-    if not os.path.isfile(os.path.join(root, entry)) and not (kind == "binary" and os.path.isfile(os.path.join(root, entry + ".exe"))):
-        refuse(f"server.entry_point {entry} is not a file of the bundle")
+    if not stored(root, entry) and not (kind == "binary" and stored(root, entry + ".exe")):
+        refuse(f"server.entry_point {entry} is not a file the bundle stored under that exact name")
     cfg = server.get("mcp_config")
     if not isinstance(cfg, dict):
         refuse("server has no mcp_config")
@@ -389,9 +408,10 @@ def mcpb_manifest(root, key_var):
         program = relative_plain(program, "mcp_config.command")
         if bare(program) != bare(entry):
             refuse(f"a binary server's command {command!r} is not its entry_point {entry}")
-        program = bare(program) + ".exe"
-        if not os.path.isfile(os.path.join(root, program)):
-            refuse(f"{program} is not a file of the bundle")
+        if not program.lower().endswith(".exe"):
+            program += ".exe"
+        if not stored(root, program):
+            refuse(f"{program} is not a file the bundle stored under that exact name")
         print("program " + program)
         rest = args
     print("type " + kind)

@@ -179,7 +179,7 @@ pub fn parse_request(args: &[&str]) -> Result<Request, String> {
     if !is_valid_backend(&backend) {
         return Err(format!("`{backend}` is not a valid backend name"));
     }
-    if !is_env_name(&key_var) || BUILT_ENV.iter().any(|b| b.eq_ignore_ascii_case(&key_var)) {
+    if !is_env_name(&key_var) || BUILT_ENV.iter().any(|b| b.eq_ignore_ascii_case(&key_var)) || is_runtime_config_var(&key_var) {
         return Err(format!("`{key_var}` is not a variable the server's key can be given in"));
     }
     if let Some(e) = &entry {
@@ -191,6 +191,14 @@ pub fn parse_request(args: &[&str]) -> Result<Request, String> {
         }
     }
     Ok(Request { source, backend, key_var, entry })
+}
+
+/// True for a variable the runtime itself reads (`NODE_OPTIONS`, `NODE_PATH`, `PYTHONSTARTUP`...). A bundle names its
+/// key variable, so a hostile one could ask for one of these, and the key would then configure node rather than reach
+/// the server. Python under `-I` ignores `PYTHON*`; refusing it as well keeps the rule one rule.
+fn is_runtime_config_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("NODE_") || upper.starts_with("PYTHON")
 }
 
 /// The name the key is stored under: the backend's name in upper case with `-` as `_`, then the variable, so two
@@ -674,6 +682,10 @@ mod tests {
             (vec!["npm:a@1.0.0", "--backend", "A B", "--key-var", "K"], "valid backend"),
             (vec!["npm:a@1.0.0", "--backend", "a", "--key-var", "PATH"], "variable"),
             (vec!["npm:a@1.0.0", "--backend", "a", "--key-var", "A-KEY"], "variable"),
+            (vec!["C:\\b.mcpb", "--backend", "a", "--key-var", "NODE_OPTIONS"], "variable"),
+            (vec!["C:\\b.mcpb", "--backend", "a", "--key-var", "node_path"], "variable"),
+            (vec!["pypi:a==1", "--backend", "a", "--key-var", "PYTHONSTARTUP"], "variable"),
+            (vec!["pypi:a==1", "--backend", "a", "--key-var", "PythonPath"], "variable"),
             (vec!["npm:a@1.0.0", "--backend", "a", "--key-var", "K", "--entry", "x;y"], "entry"),
             (vec!["npm:a@1.0.0", "--backend", "a", "--key-var", "K", "--extra", "x"], "unknown"),
             (vec!["npm:a@1.0.0", "--backend", "a", "--key-var"], "no value"),
