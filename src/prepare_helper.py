@@ -191,7 +191,221 @@ def pip_entry(site, name, entry):
     print("attr " + m.group(2))
 
 
-MODES = {"npm-lock": (npm_lock, 3), "npm-bin": (npm_bin, 3), "pip-lock": (pip_lock, 4), "pip-entry": (pip_entry, 3)}
+# An MCP Bundle (`.mcpb`, https://github.com/modelcontextprotocol/mcpb): a zip holding `manifest.json`, the server and
+# its dependencies. `mcpb sign` appends a block after the zip, `MCPB_SIG_V1`, a 4-byte little-endian length, the
+# signature, `MCPB_SIG_END`. The block is cut off and NOT verified: the lock is the package digest the administrator
+# pastes, never the bundle's signer.
+MCPB_TOTAL_BYTES = 1 << 30
+MCPB_ENTRIES = 200_000
+S_IFMT, S_IFREG, S_IFDIR = 0o170000, 0o100000, 0o040000
+DOS_REPARSE_POINT = 0x400
+
+
+def mcpb_zip_bytes(raw):
+    end, start = b"MCPB_SIG_END", b"MCPB_SIG_V1"
+    if not raw.endswith(end):
+        return raw
+    at = raw.rfind(start, 0, len(raw) - len(end))
+    if at < 0:
+        refuse("the bundle ends with MCPB_SIG_END and holds no MCPB_SIG_V1")
+    body = raw[at + len(start):len(raw) - len(end)]
+    if len(body) < 4 or int.from_bytes(body[:4], "little") != len(body) - 4:
+        refuse("the bundle's signature block does not have the length it declares")
+    return raw[:at]
+
+
+def mcpb_unzip(bundle, out):
+    # Every entry is judged before anything is written: plain names only, no link, no `..`, no absolute path, no
+    # stream (`:`), no device name, no two names that differ only by case, and a ceiling on entries and bytes.
+    import io, os, zipfile
+    if os.listdir(out):
+        refuse(f"{out} is not empty")
+    with open(bundle, "rb") as f:
+        raw = mcpb_zip_bytes(f.read())
+    try:
+        z = zipfile.ZipFile(io.BytesIO(raw))
+        infos = z.infolist()
+    except (zipfile.BadZipFile, ValueError) as e:
+        refuse(f"the bundle is not a zip ({e})")
+    if len(infos) > MCPB_ENTRIES:
+        refuse(f"the bundle holds {len(infos)} entries, more than {MCPB_ENTRIES}")
+    seen, dirs, files, file_names = {}, set(), [], set()
+    for info in infos:
+        name = info.filename
+        # zipfile turns a `\` in a stored name into `/` and cuts the name at a NUL; the raw name is judged instead.
+        if info.orig_filename != name:
+            refuse(f"`{info.orig_filename!r}` is stored with a `\\` or a NUL; a bundle names entries with `/` only")
+        if info.flag_bits & 0x1:
+            refuse(f"`{name}` is encrypted")
+        mode = info.external_attr >> 16
+        if info.create_system == 3 and (mode & S_IFMT) not in (0, S_IFREG, S_IFDIR):
+            refuse(f"`{name}` is a link or a special file")
+        if info.external_attr & DOS_REPARSE_POINT:
+            refuse(f"`{name}` is a reparse point")
+        is_dir = name.endswith("/")
+        rel = name[:-1] if is_dir else name
+        if rel.startswith("/") or not rel:
+            refuse(f"`{name}` is an absolute path or has no name")
+        parts = rel.split("/")
+        for p in parts:
+            if not plain(p):
+                refuse(f"`{name}`: `{p}` is not a plain name (no `..`, `:`, `\\`, device name or control character)")
+        for i in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:i])
+            folded = prefix.lower()
+            if seen.setdefault(folded, prefix) != prefix:
+                refuse(f"`{seen[folded]}` and `{prefix}` differ only by case")
+            if i < len(parts) or is_dir:
+                dirs.add(folded)
+        if not is_dir:
+            if rel.lower() in file_names:
+                refuse(f"`{name}` appears twice")
+            file_names.add(rel.lower())
+            files.append((rel, info))
+    for rel, _ in files:
+        if rel.lower() in dirs:
+            refuse(f"`{rel}` is both a file and a folder")
+    if "manifest.json" not in {rel for rel, _ in files}:
+        refuse("the bundle has no manifest.json at its root")
+    total = 0
+    for rel, info in files:
+        path = os.path.join(out, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with z.open(info) as src, open(path, "xb") as dst:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MCPB_TOTAL_BYTES:
+                    refuse(f"the bundle unpacks to more than {MCPB_TOTAL_BYTES} bytes")
+                dst.write(chunk)
+    for d in dirs:
+        os.makedirs(os.path.join(out, *seen[d].split("/")), exist_ok=True)
+    print(f"files {len(files)}")
+
+
+TEMPLATE = re.compile(r"\$\{[^}]*\}")
+DIRNAME = "${__dirname}"
+
+
+def mcpb_text(v, what):
+    # One line of plain text with no template other than ${__dirname}; it goes into the conf as one line.
+    if not isinstance(v, str) or not v or v != v.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in v):
+        refuse(f"{what} {v!r} is not one line of text without surrounding spaces")
+    for t in TEMPLATE.findall(v):
+        if t != DIRNAME:
+            refuse(f"{what} {v!r} uses {t}; a prepared server takes only ${{__dirname}}")
+    if "${" in TEMPLATE.sub("", v):
+        refuse(f"{what} {v!r} holds an unclosed template")
+    return v
+
+
+def mcpb_rel(v, root, what, folder=False):
+    import os
+    if not v.startswith(DIRNAME + "/") and not v.startswith(DIRNAME + "\\"):
+        refuse(f"{what} {v!r} is not ${{__dirname}}/<path>")
+    rel = relative_plain(v[len(DIRNAME) + 1:], what)
+    full = os.path.join(root, rel)
+    if not (os.path.isdir(full) if folder else os.path.isfile(full)):
+        refuse(f"{what} {v!r} names no {'folder' if folder else 'file'} in the bundle")
+    return rel
+
+
+def mcpb_manifest(root, key_var):
+    import importlib.machinery, os
+    m = load_json(os.path.join(root, "manifest.json"))
+    for field in ("manifest_version", "name", "version"):
+        if not isinstance(m.get(field), str) or not m[field]:
+            refuse(f"manifest.json has no {field}")
+    server = m.get("server")
+    if not isinstance(server, dict):
+        refuse("manifest.json has no server")
+    kind = server.get("type")
+    if kind == "uv":
+        refuse("a uv server bundles no dependencies, so it cannot be prepared without resolving; this cut refuses it")
+    if kind not in ("node", "python", "binary"):
+        refuse(f"server.type {kind!r} is not node, python or binary")
+    entry = server.get("entry_point")
+    if not isinstance(entry, str):
+        refuse("server has no entry_point")
+    entry = relative_plain(entry, "server.entry_point")
+    if not os.path.isfile(os.path.join(root, entry)) and not (kind == "binary" and os.path.isfile(os.path.join(root, entry + ".exe"))):
+        refuse(f"server.entry_point {entry} is not a file of the bundle")
+    cfg = server.get("mcp_config")
+    if not isinstance(cfg, dict):
+        refuse("server has no mcp_config")
+    for k in cfg:
+        if k not in ("command", "args", "env", "platform_overrides"):
+            refuse(f"mcp_config.{k} is not a field this cut understands")
+    over = cfg.get("platform_overrides", {})
+    if not isinstance(over, dict):
+        refuse("mcp_config.platform_overrides is not an object")
+    win = over.get("win32", {})
+    if not isinstance(win, dict) or any(k not in ("command", "args", "env") for k in win):
+        refuse("platform_overrides.win32 holds a field other than command, args and env")
+    command = win.get("command", cfg.get("command"))
+    args = win.get("args", cfg.get("args", []))
+    env = win.get("env", cfg.get("env", {}))
+    if not isinstance(args, list) or not isinstance(env, dict):
+        refuse("mcp_config.args is not a list or mcp_config.env is not an object")
+    command = mcpb_text(command, "mcp_config.command")
+    args = [mcpb_text(a, "an argument") for a in args]
+
+    # The environment: the one key variable becomes the stored secret, whatever its value names; a python server's
+    # PYTHONPATH becomes folders the conf puts on sys.path. Anything else could reach the runtime (NODE_OPTIONS,
+    # PYTHONSTARTUP...), so it refuses.
+    paths = []
+    if key_var not in env:
+        refuse(f"mcp_config.env does not set {key_var}; give --key-var the variable it sets ({', '.join(sorted(env)) or 'none'})")
+    for k, v in env.items():
+        if k == key_var:
+            continue
+        if kind == "python" and k == "PYTHONPATH" and isinstance(v, str):
+            for part in v.split(";"):
+                paths.append(mcpb_rel(mcpb_text(part, "a PYTHONPATH entry"), root, "a PYTHONPATH entry", folder=True))
+            continue
+        refuse(f"mcp_config.env sets {k}; a prepared server takes only its key ({key_var})")
+
+    if kind == "node":
+        if command != "node" or not args or mcpb_rel(args[0], root, "the first argument") != entry:
+            refuse(f"a node server runs `node ${{__dirname}}/{entry} ...`; an option before the script is never taken")
+        rest = args[1:]
+    elif kind == "python":
+        if command not in ("python", "python3") or not args or mcpb_rel(args[0], root, "the first argument") != entry:
+            refuse(f"a python server runs `python ${{__dirname}}/{entry} ...`; an option before the script is never taken")
+        rest = args[1:]
+        # A module tagged for a CPython build is loaded only by that build; an untagged `.pyd` is the stable ABI's.
+        tagged = re.compile(r"\.cp\d+-[A-Za-z0-9_]+\.pyd$", re.IGNORECASE)
+        for dirpath, _, names in os.walk(root):
+            for n in names:
+                tag = tagged.search(n)
+                if tag and tag.group(0).lower() not in importlib.machinery.EXTENSION_SUFFIXES:
+                    refuse(f"{n} is built for another Python than the release's ({importlib.machinery.EXTENSION_SUFFIXES[0]})")
+    else:
+        program = command[len(DIRNAME) + 1:] if command.startswith(DIRNAME + "/") else command
+        # The spec's own example names the binary relative to the bundle, with no ${__dirname}; Windows adds `.exe`.
+        bare = lambda s: s[:-4] if s.lower().endswith(".exe") else s
+        program = relative_plain(program, "mcp_config.command")
+        if bare(program) != bare(entry):
+            refuse(f"a binary server's command {command!r} is not its entry_point {entry}")
+        program = bare(program) + ".exe"
+        if not os.path.isfile(os.path.join(root, program)):
+            refuse(f"{program} is not a file of the bundle")
+        print("program " + program)
+        rest = args
+    print("type " + kind)
+    print("name " + mcpb_text(m["name"], "name"))
+    print("version " + mcpb_text(m["version"], "version"))
+    print("entry " + entry)
+    for p in paths:
+        print("path " + p)
+    for a in rest:
+        print("arg " + a)
+
+
+MODES = {"npm-lock": (npm_lock, 3), "npm-bin": (npm_bin, 3), "pip-lock": (pip_lock, 4), "pip-entry": (pip_entry, 3),
+         "mcpb-unzip": (mcpb_unzip, 2), "mcpb-manifest": (mcpb_manifest, 2)}
 
 if len(sys.argv) < 2 or sys.argv[1] not in MODES or len(sys.argv) - 2 != MODES[sys.argv[1]][1]:
     refuse("usage: <mode> <arguments>; the modes are " + ", ".join(MODES))

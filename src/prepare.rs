@@ -1,6 +1,11 @@
 //! `ibb-setup --prepare`: builds the package of an MCP server outside the release's reviewed list, WITHOUT elevation,
 //! for `ibb-setup --add-unreviewed` to add behind the manifest digest an administrator pastes.
 //!
+//! A server given as an MCP Bundle (an `.mcpb` file) already holds its dependencies: the helper unzips it with plain
+//! names only and maps its manifest onto the release's runtime, accepting `${__dirname}` as the one template and the
+//! key variable as the one environment entry (plus `PYTHONPATH` for a python bundle, which the conf turns into
+//! `sys.path`). A node bundle's options never reach node: only the script comes before its arguments.
+//!
 //! The server comes from npm (`npm:<name>@<exact version>`) or PyPI (`pypi:<name>==<exact version>`). Every tool that
 //! touches it is the release's own runtime, checked against the digest the setup image embeds and named by absolute
 //! path: npm resolves a lock with `--package-lock-only --ignore-scripts` and builds the tree with `npm ci
@@ -41,6 +46,8 @@ pub const NPM_REGISTRY: &str = "https://registry.npmjs.org/";
 pub enum Source {
     Npm { name: String, version: String },
     Pypi { name: String, version: String },
+    /// An MCP Bundle file, named by its absolute path.
+    Mcpb { path: PathBuf },
 }
 
 /// What `--prepare` was asked.
@@ -58,7 +65,8 @@ pub struct Prepared {
     pub package: PathBuf,
     pub manifest_sha256: [u8; 32],
     pub files: usize,
-    pub packages: String,
+    /// What was prepared, in one line: the number of packages resolved, or the bundle's name, version and digest.
+    pub summary: String,
     pub command: String,
 }
 
@@ -105,8 +113,15 @@ fn is_pypi_version(v: &str) -> bool {
     v.bytes().next().is_some_and(|b| b.is_ascii_digit()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"!.-".contains(&b))
 }
 
-/// `npm:<name>@<exact version>` or `pypi:<name>==<exact version>`.
+/// `npm:<name>@<exact version>`, `pypi:<name>==<exact version>`, or the absolute path of an `.mcpb` file.
 pub fn parse_source(s: &str) -> Result<Source, String> {
+    if s.to_ascii_lowercase().ends_with(".mcpb") {
+        let path = PathBuf::from(s);
+        if !path.is_absolute() || s.starts_with(r"\\") {
+            return Err(format!("`{s}`: a bundle is named by its absolute path on a local drive"));
+        }
+        return Ok(Source::Mcpb { path });
+    }
     if let Some(spec) = s.strip_prefix("npm:") {
         let (name, version) = spec.rsplit_once('@').filter(|(n, _)| !n.is_empty()).ok_or(format!(
             "`{s}`: an npm server is npm:<name>@<exact version>"
@@ -129,7 +144,7 @@ pub fn parse_source(s: &str) -> Result<Source, String> {
         }
         return Ok(Source::Pypi { name: name.into(), version: version.into() });
     }
-    Err(format!("`{s}` is neither npm:<name>@<version> nor pypi:<name>==<version>"))
+    Err(format!("`{s}` is neither npm:<name>@<version>, pypi:<name>==<version> nor the path of an .mcpb file"))
 }
 
 /// `--prepare <source> --backend <name> --key-var <VAR> [--entry <name>]`, the options in any order, each once.
@@ -168,6 +183,9 @@ pub fn parse_request(args: &[&str]) -> Result<Request, String> {
         return Err(format!("`{key_var}` is not a variable the server's key can be given in"));
     }
     if let Some(e) = &entry {
+        if matches!(source, Source::Mcpb { .. }) {
+            return Err("--entry does not apply to a bundle: its manifest names the program".into());
+        }
         if e.is_empty() || !e.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
             return Err(format!("`{e}` is not an entry name"));
         }
@@ -264,6 +282,66 @@ pub fn write_manifest(package: &Path, backend: &str) -> Result<([u8; 32], usize)
 /// tree holds no link (the walk after `npm ci` refuses one), so the path as given is the real one.
 fn node_args(script: &Path) -> Vec<String> {
     vec!["--preserve-symlinks".into(), "--preserve-symlinks-main".into(), script.to_string_lossy().into_owned()]
+}
+
+/// `s` as a Python string literal in plain ASCII: what a conf line can carry, whatever the bundle's text holds.
+fn py_literal(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            ' '..='~' => out.push(c),
+            c if (c as u32) <= 0xFFFF => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The `-c` text that runs a bundled Python server the way `python <script> <args>` would. `-I` keeps `PYTHONPATH`
+/// and the script's folder off `sys.path`, so the code puts them there itself: the script's folder first, then the
+/// folders the bundle's `PYTHONPATH` named, in its order.
+fn python_launcher(script: &Path, paths: &[PathBuf], args: &[String]) -> String {
+    let folder = script.parent().unwrap_or(script);
+    let path_list: Vec<String> = std::iter::once(folder).chain(paths.iter().map(PathBuf::as_path))
+        .map(|p| py_literal(&p.to_string_lossy())).collect();
+    let script = py_literal(&script.to_string_lossy());
+    let argv: Vec<String> = std::iter::once(script.clone()).chain(args.iter().map(|a| py_literal(a))).collect();
+    format!(
+        "import sys, runpy; sys.path[0:0] = [{}]; sys.argv = [{}]; runpy.run_path({script}, run_name=\"__main__\")",
+        path_list.join(", "),
+        argv.join(", ")
+    )
+}
+
+/// A relative path the helper returned, judged again here: plain names joined by `\`.
+fn plain_relative(rel: &str) -> Result<&str, String> {
+    if rel.split('\\').all(is_plain_component) {
+        Ok(rel)
+    } else {
+        Err(format!("the check returned `{rel}`, which is not a relative path of plain names"))
+    }
+}
+
+/// Extracts the release's Node zip into the scratch and returns `node.exe` and npm's script.
+fn unpack_node(release: &Path, runtimes: &[Runtime], scratch: &Path, env: &Env, system: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let (zip, file) = runtime_bytes(release, runtimes, RuntimeKind::Node)?;
+    let copy = scratch.join(&file);
+    write_new(&copy, &zip)?;
+    let unpacked = scratch.join("node");
+    mkdir(&unpacked)?;
+    let mut tar = Command::new(system.join("tar.exe"));
+    tar.args(["-xf"]).arg(&copy).arg("-C").arg(&unpacked);
+    run(tar, env, scratch, "tar.exe")?;
+    let home = unpacked.join(file.trim_end_matches(".zip"));
+    let node = home.join("node.exe");
+    let npm_cli = home.join("node_modules").join("npm").join("bin").join("npm-cli.js");
+    if !node.is_file() || !npm_cli.is_file() {
+        return Err(format!("{file} does not hold node.exe and npm where Node's own zip has them"));
+    }
+    Ok((node, npm_cli))
 }
 
 /// A new folder under the user's temp folder, created here and never reused.
@@ -394,22 +472,10 @@ pub fn prepare(release: &Path, runtimes: &[Runtime], request: &Request) -> Resul
 
     let package = scratch.join("package");
     let target = package.join("backends").join(backend);
-    let (program, args, packages) = match &request.source {
+    let installed = root.join("backends").join(backend);
+    let (program, args, summary) = match &request.source {
         Source::Npm { name, version } => {
-            let (zip, file) = runtime_bytes(release, runtimes, RuntimeKind::Node)?;
-            let copy = scratch.join(&file);
-            write_new(&copy, &zip)?;
-            let unpacked = scratch.join("node");
-            mkdir(&unpacked)?;
-            let mut tar = Command::new(system.join("tar.exe"));
-            tar.args(["-xf"]).arg(&copy).arg("-C").arg(&unpacked);
-            run(tar, &env, &scratch, "tar.exe")?;
-            let home = unpacked.join(file.trim_end_matches(".zip"));
-            let node = home.join("node.exe");
-            let npm_cli = home.join("node_modules").join("npm").join("bin").join("npm-cli.js");
-            if !node.is_file() || !npm_cli.is_file() {
-                return Err(format!("{file} does not hold node.exe and npm where Node's own zip has them"));
-            }
+            let (node, npm_cli) = unpack_node(release, runtimes, &scratch, &env, &system)?;
             let resolve = scratch.join("resolve");
             mkdir(&resolve)?;
             let manifest = format!(
@@ -446,9 +512,8 @@ pub fn prepare(release: &Path, runtimes: &[Runtime], request: &Request) -> Resul
             for f in ["package.json", "package-lock.json"] {
                 fs::copy(resolve.join(f), app.join(f)).map_err(|e| format!("{}: {e}", app.display()))?;
             }
-            let installed = root.join("backends").join(backend);
             let script = installed.join("app").join("node_modules").join(name.replace('/', "\\")).join(&bin);
-            (installed.join("node.exe"), node_args(&script), packages)
+            (installed.join("node.exe"), node_args(&script), format!("{packages} packages"))
         }
         Source::Pypi { name, version } => {
             let report = scratch.join("pip-report.json");
@@ -476,8 +541,60 @@ pub fn prepare(release: &Path, runtimes: &[Runtime], request: &Request) -> Resul
                 return Err(format!("the console script {module}:{attr} is not module:function"));
             }
             let code = format!("import sys; import {module} as _m; sys.exit(_m.{attr}())");
-            let installed = root.join("backends").join(backend);
-            (installed.join("python.exe"), vec!["-I".to_string(), "-c".to_string(), code], packages)
+            (installed.join("python.exe"), vec!["-I".to_string(), "-c".to_string(), code], format!("{packages} packages"))
+        }
+        Source::Mcpb { path } => {
+            // One read of the developer's file; everything after works on the scratch copy, so the bundle judged is
+            // the bundle packaged, and the digest printed is of those bytes.
+            let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bundle_sha256 = to_hex(&sha256(&raw)?);
+            let copy = scratch.join("bundle.mcpb");
+            write_new(&copy, &raw)?;
+            let unpacked = scratch.join("bundle");
+            mkdir(&unpacked)?;
+            helper(&python, &env, &scratch, &["mcpb-unzip", &copy.to_string_lossy(), &unpacked.to_string_lossy()])?;
+            let m = helper(&python, &env, &scratch, &["mcpb-manifest", &unpacked.to_string_lossy(), &request.key_var])?;
+            let kind = answer(&m, "type")?.to_string();
+            let entry_rel = plain_relative(answer(&m, "entry")?)?.to_string();
+            let summary = format!(
+                "{} {}, a {kind} bundle with SHA-256 {bundle_sha256}",
+                answer(&m, "name")?,
+                answer(&m, "version")?
+            );
+            let app = installed.join("app");
+            let dirname = app.to_string_lossy().into_owned();
+            // `${__dirname}` is the only template the check let through; it becomes the installed bundle's folder.
+            let rest: Vec<String> = m.iter().filter(|(k, _)| k == "arg").map(|(_, v)| v.replace("${__dirname}", &dirname)).collect();
+            let (program, args) = match kind.as_str() {
+                "node" => {
+                    let (node, _) = unpack_node(release, runtimes, &scratch, &env, &system)?;
+                    fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+                    fs::copy(&node, target.join("node.exe")).map_err(|e| format!("{}: {e}", target.display()))?;
+                    let mut args = node_args(&app.join(&entry_rel));
+                    args.extend(rest);
+                    (installed.join("node.exe"), args)
+                }
+                "python" => {
+                    let mut paths = Vec::new();
+                    for (_, rel) in m.iter().filter(|(k, _)| k == "path") {
+                        paths.push(app.join(plain_relative(rel)?));
+                    }
+                    fs::create_dir_all(package.join("backends")).map_err(|e| format!("{}: {e}", package.display()))?;
+                    let second = scratch.join("python-scratch-2");
+                    mkdir(&second)?;
+                    stage::unpack_python(&py_bytes, &second, &target)?;
+                    let code = python_launcher(&app.join(&entry_rel), &paths, &rest);
+                    (installed.join("python.exe"), vec!["-I".to_string(), "-c".to_string(), code])
+                }
+                "binary" => {
+                    let program = plain_relative(answer(&m, "program")?)?.to_string();
+                    fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+                    (app.join(program), rest)
+                }
+                other => return Err(format!("the check returned a server type `{other}`")),
+            };
+            fs::rename(&unpacked, target.join("app")).map_err(|e| format!("{}: {e}", target.display()))?;
+            (program, args, summary)
         }
     };
 
@@ -487,7 +604,7 @@ pub fn prepare(release: &Path, runtimes: &[Runtime], request: &Request) -> Resul
     write_new(&package.join("backends").join(format!("{backend}.conf")), conf.as_bytes())?;
     let (manifest_sha256, files) = write_manifest(&package, backend)?;
     let command = std::iter::once(program.to_string_lossy().into_owned()).chain(args).collect::<Vec<_>>().join(" ");
-    Ok(Prepared { package, manifest_sha256, files, packages, command })
+    Ok(Prepared { package, manifest_sha256, files, summary, command })
 }
 
 #[cfg(test)]
@@ -512,8 +629,29 @@ mod tests {
         for bad in ["npm:left-pad", "npm:left-pad@^1.3.0", "npm:left-pad@latest", "npm:left-pad@1.3", "npm:Left-Pad@1.0.0",
                     "npm:@scope@1.0.0", "npm:@1.0.0", "npm:.x@1.0.0", "npm:a b@1.0.0", "npm:x@1.0.0-",
                     "pypi:mcp>=1.0", "pypi:mcp==", "pypi:-mcp==1.0", "pypi:mcp==1.0+local", "pypi:mcp==1.0;x",
-                    "left-pad@1.3.0", "C:\\x.mcpb", ""] {
+                    "left-pad@1.3.0", "x.mcpb", "dir\\x.mcpb", "\\\\host\\share\\x.mcpb", "\\x.mcpb", ""] {
             assert!(parse_source(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_source("C:\\Users\\dev\\srv.MCPB").unwrap(), Source::Mcpb { path: PathBuf::from("C:\\Users\\dev\\srv.MCPB") });
+        let e = parse_request(&["C:\\b.mcpb", "--backend", "b", "--key-var", "K", "--entry", "x"]).unwrap_err();
+        assert!(e.contains("does not apply to a bundle"), "{e}");
+    }
+
+    #[test]
+    fn a_bundle_launcher_is_one_ascii_line_the_conf_keeps() {
+        assert_eq!(py_literal(r#"C:\a "b"\é"#), r#""C:\\a \"b\"\\\u00e9""#);
+        assert_eq!(py_literal("\u{1F600}"), r#""\U0001f600""#);
+        let root = Path::new(r"C:\Program Files\identity-boundary-broker");
+        let app = root.join(r"backends\p\app");
+        let code = python_launcher(&app.join(r"server\main.py"), &[app.join(r"server\lib")], &["--x=1".into(), "a b".into()]);
+        assert!(code.is_ascii() && !code.contains('\n'), "{code}");
+        assert!(code.contains(r#"sys.path[0:0] = ["C:\\Program Files\\identity-boundary-broker\\backends\\p\\app\\server", "C:\\Program Files\\identity-boundary-broker\\backends\\p\\app\\server\\lib"]"#), "{code}");
+        assert!(code.contains(r#"sys.argv = ["C:\\Program Files\\identity-boundary-broker\\backends\\p\\app\\server\\main.py", "--x=1", "a b"]"#), "{code}");
+        let conf = conf_text(&root.join(r"backends\p\python.exe"), &["-I".into(), "-c".into(), code.clone()], "K", "P_K");
+        assert_eq!(config::parse_backend(&conf, root).unwrap().args[2], code);
+        assert!(plain_relative(r"server\main.py").is_ok());
+        for bad in [r"..\x", r"server\\x", r"a:b", "CON", ""] {
+            assert!(plain_relative(bad).is_err(), "{bad}");
         }
     }
 

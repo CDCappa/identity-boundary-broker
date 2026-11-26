@@ -178,7 +178,7 @@ fn prepare(args: &[&str]) -> Result<(), String> {
     println!("Preparing {}. This fetches the server and its dependencies; nothing of it runs here.", request.backend);
     let p = prepare::prepare(release, &runtimes, &request)?;
     println!();
-    println!("Prepared {}: {} packages, {} files.", request.backend, p.packages, p.files);
+    println!("Prepared {}: {}, {} files.", request.backend, p.summary, p.files);
     println!("It will run, contained: {}", p.command);
     println!("Package folder: {}", p.package.display());
     println!("Package manifest SHA-256: {}", to_hex(&p.manifest_sha256));
