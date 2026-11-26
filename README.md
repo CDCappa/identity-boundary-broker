@@ -65,7 +65,7 @@ The relay refuses to run from an elevated console. A session connects as your no
 
 ## Add an MCP server that takes an API key
 
-A release can carry MCP servers that need an API key. These are the reviewed list: servers whose code was reviewed for
+A release can carry MCP servers that need an API key. These servers form the reviewed list. Their code was reviewed for
 this release. You add each one separately, after the install. At the end of the install, the setup asks about each one.
 You can also add one later.
 
@@ -94,6 +94,85 @@ You can also add one later.
 The setup writes the key into a folder that only administrators and the service can open. The service encrypts the key
 there and removes the plain copy before the setup ends. The setup keeps no copy of its own.
 
+## Add an MCP server outside the reviewed list
+
+Nobody reviewed the code of a server outside the reviewed list. So the broker runs it inside a Windows AppContainer of
+its own, which has less privilege. Adding one takes two steps. First you prepare the server under your own account. Then
+an administrator adds it.
+
+1. **Prepare it in an ordinary console, not the administrator one.** The setup refuses to prepare from an elevated
+   console. The command takes three values:
+   - the server;
+   - a backend name for it, after `--backend`;
+   - the environment variable that the server reads its key from, after `--key-var`.
+
+   ```
+   .\ibb-setup.exe --prepare npm:<name>@<exact version> --backend <backend> --key-var <VARIABLE>
+   .\ibb-setup.exe --prepare pypi:<name>==<exact version> --backend <backend> --key-var <VARIABLE>
+   .\ibb-setup.exe --prepare C:\full\path\to\server.mcpb --backend <backend> --key-var <VARIABLE>
+   ```
+
+   The version must be exact. The prepare step refuses a range or a tag. When an npm package declares several
+   programs, or a PyPI package declares several console scripts, add `--entry <name>` to choose one. The prepare step
+   fetches the server and its dependencies from `https://registry.npmjs.org/` or `https://pypi.org/simple`, or reads
+   the bundle you named. None of the server's code runs during the prepare step. At the end, the prepare step prints the
+   package folder and the package's SHA-256.
+
+2. **Add it in an administrator console.** Paste the line that the prepare step printed:
+
+   ```
+   .\ibb-setup.exe --add-unreviewed "<package folder>" --manifest-sha256 <digest>
+   ```
+
+   The setup copies the package into an admin-only folder and checks every file against the digest you pasted. If any
+   file changed after the prepare step, the setup refuses the whole package. Then the setup asks for the key, as
+   `--add` does, and prints the `claude mcp add` line.
+
+The digest you paste guarantees that the administrator adds exactly the files that the prepare step checked.
+
+### What the prepare step refuses
+
+- An npm package or dependency that declares an install script. Installing it would mean running that script's code.
+- An npm optional dependency. These are usually per-platform native builds, which this version does not install.
+- A PyPI package or dependency that has no wheel. Building a source distribution runs its code.
+- Any link, and any file name Windows treats specially, in the tree the prepare step builds.
+- In a bundle (an `.mcpb` file):
+  - a stored name with `..`, an absolute path, a drive, a `:`, a `\`, a device name such as `CON` or `NUL`, or two names
+    that differ only by case;
+  - a link or an encrypted entry;
+  - a `uv` server, because it bundles no dependencies and would have to be resolved;
+  - any template in `mcp_config` other than `${__dirname}`, such as `${user_config.*}` or `${HOME}`;
+  - any environment entry other than the key variable. A python server may also set `PYTHONPATH` to folders of the
+    bundle;
+  - for node and python, anything before the script in `args`, such as a runtime option;
+  - for python, a compiled module built for a different Python version than the release's.
+
+A bundle runs on the release's own Node or Python, never on one from your PATH. For a python server, each `PYTHONPATH`
+folder is also read as a site folder, so its `.pth` files run. A folder that `pip install --target` filled needs that,
+because pywin32 reaches its own folders through a `.pth` file. The prepare step removes a signature that `mcpb sign`
+appended, and it does not verify that signature. The digest you paste protects the package, not the signer.
+
+### What the AppContainer gives, and what it does not
+
+- The server runs with less privilege than your account. It cannot read your files or the broker's other secrets.
+- The server can read its own folder and cannot write to it. So it cannot plant a link there after the prepare step
+  checked the tree.
+- The runtime's options come only from the configuration that the prepare step writes. A `package.json` or a bundle
+  cannot add one.
+- The server holds its own key and has network access. It can send its key, and anything Claude Code sends it, to any
+  host.
+- If another program running as you plants code during the prepare step, that code becomes part of the package the
+  administrator adds. It runs inside the AppContainer, so it reaches only what the server reaches.
+- A server does not run if it needs any of these:
+  - an install script;
+  - a callback on a local port;
+  - a folder it can write to.
+- The servers that run in an AppContainer share the global atom table of the service's window station. One of these
+  servers can read and add the atom names that another one registers.
+- Preparing a PyPI package does not give byte-for-byte reproducible results, because pip writes the build folder's path
+  into its launchers. Preparing the same version twice gives two different digests. Preparing an npm package or a
+  bundle gives the same digest every time.
+
 ## Uninstall
 
 In an administrator console, run this command from the extracted release folder:
@@ -113,6 +192,5 @@ folder is still in use. After a restart, run the same command again to delete th
 
 - The broker serves Google Workspace, but a release does not yet carry the OAuth client that lets you sign in with your
   own account.
-- You cannot yet add an MCP server that is not on the reviewed list. Such a server will run only inside an enclosure, so
-  it will not be able to read your files or write outside its own folder. The enclosure is built, but no release
-  offers it yet.
+- The setup does not yet update or remove a server you added. A new version of a server outside the reviewed list
+  cannot be added over the old one.

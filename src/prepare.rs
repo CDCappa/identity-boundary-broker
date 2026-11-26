@@ -302,16 +302,21 @@ fn py_literal(s: &str) -> String {
 
 /// The `-c` text that runs a bundled Python server the way `python <script> <args>` would. `-I` keeps `PYTHONPATH`
 /// and the script's folder off `sys.path`, so the code puts them there itself: the script's folder first, then the
-/// folders the bundle's `PYTHONPATH` named, in its order.
+/// folders the bundle's `PYTHONPATH` named, in its order. Each of those folders is also read as a site folder, so its
+/// `.pth` files run, which `PYTHONPATH` alone would not do: a folder filled by `pip install --target` keeps pywin32's
+/// own folders behind a `.pth`, and the MCP SDK imports pywin32 on Windows, so without it no such bundle starts.
 fn python_launcher(script: &Path, paths: &[PathBuf], args: &[String]) -> String {
     let folder = script.parent().unwrap_or(script);
     let path_list: Vec<String> = std::iter::once(folder).chain(paths.iter().map(PathBuf::as_path))
         .map(|p| py_literal(&p.to_string_lossy())).collect();
+    let site_list: Vec<String> = paths.iter().map(|p| py_literal(&p.to_string_lossy())).collect();
     let script = py_literal(&script.to_string_lossy());
     let argv: Vec<String> = std::iter::once(script.clone()).chain(args.iter().map(|a| py_literal(a))).collect();
     format!(
-        "import sys, runpy; sys.path[0:0] = [{}]; sys.argv = [{}]; runpy.run_path({script}, run_name=\"__main__\")",
+        "import sys, runpy, site; sys.path[0:0] = [{}]; list(map(site.addsitedir, [{}])); sys.argv = [{}]; \
+         runpy.run_path({script}, run_name=\"__main__\")",
         path_list.join(", "),
+        site_list.join(", "),
         argv.join(", ")
     )
 }
@@ -646,6 +651,7 @@ mod tests {
         let code = python_launcher(&app.join(r"server\main.py"), &[app.join(r"server\lib")], &["--x=1".into(), "a b".into()]);
         assert!(code.is_ascii() && !code.contains('\n'), "{code}");
         assert!(code.contains(r#"sys.path[0:0] = ["C:\\Program Files\\identity-boundary-broker\\backends\\p\\app\\server", "C:\\Program Files\\identity-boundary-broker\\backends\\p\\app\\server\\lib"]"#), "{code}");
+        assert!(code.contains(r#"list(map(site.addsitedir, ["C:\\Program Files\\identity-boundary-broker\\backends\\p\\app\\server\\lib"]))"#), "{code}");
         assert!(code.contains(r#"sys.argv = ["C:\\Program Files\\identity-boundary-broker\\backends\\p\\app\\server\\main.py", "--x=1", "a b"]"#), "{code}");
         let conf = conf_text(&root.join(r"backends\p\python.exe"), &["-I".into(), "-c".into(), code.clone()], "K", "P_K");
         assert_eq!(config::parse_backend(&conf, root).unwrap().args[2], code);
