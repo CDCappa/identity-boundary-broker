@@ -148,8 +148,8 @@ The digest you paste guarantees that the administrator adds exactly the files th
   - for python, a compiled module built for a different Python version than the release's.
 
 A bundle runs on the release's own Node or Python, never on one from your PATH. For a python server, each `PYTHONPATH`
-folder is also read as a site folder, so its `.pth` files run. A folder that `pip install --target` filled needs that,
-because pywin32 reaches its own folders through a `.pth` file. The prepare step removes a signature that `mcpb sign`
+folder is also treated as a site directory, so the `.pth` files in it run. A folder filled by `pip install --target`
+needs this behaviour, because pywin32 adds its own folders to the import path through a `.pth` file. The prepare step removes a signature that `mcpb sign`
 appended, and it does not verify that signature. The digest you paste protects the package, not the signer.
 
 ### What the AppContainer gives, and what it does not
