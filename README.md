@@ -209,6 +209,9 @@ handout.exe --name <conf name> -- <program> [<arg>...]
   client said it would start, the arm's nonce, and the outcome. The value is never in it.
 - A request that reaches the value gets a `requested` line before the value is sent. If that line cannot be written,
   the request is refused and nothing is sent. Every request then gets a line with `served` or the reason for the refusal.
+- `served` means the service sent the value to `handout.exe`. It does not mean the program started. `handout.exe` can
+  still refuse to start the program after it has the value, for example when an argument for a `.cmd` or `.bat` file
+  holds a line feed. In that case it exits with code 2 and drops the value, and the log keeps the `served` line.
 - A client has 5 seconds to send its whole request. A slower client is refused.
 
 Any process of the same user can read a running program's environment. So a value handed out this way is protected from
