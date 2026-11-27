@@ -1193,11 +1193,12 @@ function Get-BrokerCopyBaseRefusals([string]$Source, [hashtable]$Pins) {
     $rel = 'backends\' + $item.FullName.Substring($root.Length).TrimStart('\')
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $refusals.Add("${rel}: es un enlace"); continue }
     if ($item.PSIsContainer) { continue }
-    $key = @($Pins.Keys | Where-Object { Test-SamePath $_ $rel })
-    if ($key.Count -ne 1) { $refusals.Add("${rel}: la base firmada no lo fija"); continue }
-    $seen[$key[0]] = $true
+    # A PowerShell hashtable compares keys without regard to case, as the broker compares paths; a lookup per file
+    # keeps the judgement linear on a tree of thousands of files.
+    if (-not $Pins.ContainsKey($rel)) { $refusals.Add("${rel}: la base firmada no lo fija"); continue }
+    $seen[$rel] = $true
     $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($item.FullName)))
-    if ($got -ne $Pins[$key[0]]) { $refusals.Add("${rel}: tiene $got, la base firmada lo fija en $($Pins[$key[0]])") }
+    if ($got -ne $Pins[$rel]) { $refusals.Add("${rel}: tiene $got, la base firmada lo fija en $($Pins[$rel])") }
   }
   foreach ($k in $Pins.Keys) { if (-not $seen.ContainsKey($k)) { $refusals.Add("${k}: la base firmada lo fija y la copia no lo tiene") } }
   $refusals.ToArray()
@@ -1221,13 +1222,13 @@ function Get-BrokerTreePins([string]$Root) {
 # The mismatches between two pin sets (relative path -> SHA-256), compared without regard to case as the broker does.
 function Compare-BrokerPinSets([hashtable]$Want, [hashtable]$Have, [string]$WantLabel, [string]$HaveLabel) {
   $out = [Collections.Generic.List[string]]::new()
+  # Both sets are PowerShell hashtables, whose keys compare without regard to case, so each lookup is direct.
   foreach ($k in ($Want.Keys | Sort-Object)) {
-    $h = @($Have.Keys | Where-Object { Test-SamePath $_ $k })
-    if ($h.Count -ne 1) { $out.Add("${k}: esta en $WantLabel y no en $HaveLabel"); continue }
-    if ($Want[$k] -ne $Have[$h[0]]) { $out.Add("${k}: difiere, en $WantLabel es $($Want[$k]) y en $HaveLabel es $($Have[$h[0]])") }
+    if (-not $Have.ContainsKey($k)) { $out.Add("${k}: esta en $WantLabel y no en $HaveLabel"); continue }
+    if ($Want[$k] -ne $Have[$k]) { $out.Add("${k}: difiere, en $WantLabel es $($Want[$k]) y en $HaveLabel es $($Have[$k])") }
   }
   foreach ($k in ($Have.Keys | Sort-Object)) {
-    if (-not @($Want.Keys | Where-Object { Test-SamePath $_ $k }).Count) { $out.Add("${k}: esta en $HaveLabel y no en $WantLabel") }
+    if (-not $Want.ContainsKey($k)) { $out.Add("${k}: esta en $HaveLabel y no en $WantLabel") }
   }
   $out.ToArray()
 }
