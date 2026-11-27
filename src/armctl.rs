@@ -166,7 +166,7 @@ pub fn arm_backend(backend: &str, minutes: &str) -> Result<(), String> {
     let minutes: u64 = minutes.parse().map_err(|_| format!("`{minutes}` is not a whole number of minutes"))?;
     let (root, state) = roots()?;
     verify_install_tree(&root)?;
-    let (broker, backends, _) = config::load(&root)?;
+    let (broker, backends, _, _) = config::load(&root)?;
     let cfg = backends
         .iter()
         .find(|(name, _)| name == backend)
@@ -175,13 +175,51 @@ pub fn arm_backend(backend: &str, minutes: &str) -> Result<(), String> {
     if cfg.armed_env.is_none() {
         return Err(format!("{backend} has no armed-env, so it cannot be armed"));
     }
+    write_arm(&state, backend, minutes, broker.arm_ceiling_minutes)?;
+    println!("armed: {backend} writes for {minutes} minutes; a live session, if any, was ended");
+    Ok(())
+}
+
+/// The arm file name of a `handout` conf, `handout-<name>`: a name no backend can take (`is_valid_backend`).
+pub fn handout_target(name: &str) -> String {
+    format!("{}{name}", crate::HANDOUT_ARM_PREFIX)
+}
+
+/// `broker arm --handout <name> --minutes <n>`: elevated, from the install tree's copy, as `arm --backend`. Refuses a
+/// conf without `armed = yes` and a window above that conf's own ceiling; writes `arm\handout-<name>` with a new nonce,
+/// sends 128, and waits for the service to show the window. It opens this target only: a backend's write window and
+/// another hand-out stay as they were.
+pub fn arm_handout(name: &str, minutes: &str) -> Result<(), String> {
+    require_elevated_trusted_copy()?;
+    if !is_valid_backend(name) {
+        return Err(format!("`{name}` is not a hand-out name"));
+    }
+    let minutes: u64 = minutes.parse().map_err(|_| format!("`{minutes}` is not a whole number of minutes"))?;
+    let (root, state) = roots()?;
+    verify_install_tree(&root)?;
+    let (_, _, _, handouts) = config::load(&root)?;
+    let cfg = handouts
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, c)| c)
+        .ok_or(format!("{name} is not a serving {} conf of this install", config::HANDOUT_KIND))?;
+    let ceiling = cfg.arm_ceiling_minutes.ok_or(format!("{name} has no armed = yes, so it is never armed"))?;
+    write_arm(&state, &handout_target(name), minutes, ceiling)?;
+    println!("armed: {name} is handed out for {minutes} minutes");
+    Ok(())
+}
+
+/// Writes a new arm file for `target` under `<state>\arm\`, sends 128, and waits until the service writes the window
+/// into `<state>\status\<target>.json`.
+fn write_arm(state: &Path, target: &str, minutes: u64, ceiling_minutes: u64) -> Result<(), String> {
     let service = service_sid(NAME)?;
-    let dir = arm_dir(&state);
+    let dir = arm_dir(state);
     if !verify_arm_dir(&dir, &service)? {
         return Err(format!("{} does not exist; `broker service grant-control` creates it", dir.display()));
     }
-    let until = until_for(now(), minutes, broker.arm_ceiling_minutes)?;
+    let until = until_for(now(), minutes, ceiling_minutes)?;
     let file = ArmFile { until, nonce: new_nonce()? };
+    let backend = target;
 
     let path = dir.join(backend);
     let staged = dir.join(format!("{backend}.new"));
@@ -197,11 +235,11 @@ pub fn arm_backend(backend: &str, minutes: &str) -> Result<(), String> {
     send_control(CONTROL_ARM)?;
 
     let want = format!(r#""mode":"write","until":"{}""#, iso(until));
-    let status = status_dir(&state).join(format!("{backend}.json"));
+    let status = status_dir(state).join(format!("{backend}.json"));
     let start = Instant::now();
     loop {
         if fs::read_to_string(&status).is_ok_and(|t| t.contains(&want)) {
-            println!("armed: {backend} writes until {} ({minutes} minutes); a live session, if any, was ended", iso(until));
+            println!("window: {backend} until {}", iso(until));
             return Ok(());
         }
         if start.elapsed() > CONFIRM_TIMEOUT {
@@ -222,9 +260,11 @@ pub fn disarm() -> Result<(), String> {
     Ok(())
 }
 
-/// `broker status --backend <b>`: not elevated. Prints the status file the service wrote.
+/// `broker status --backend <b>` and `--handout <name>` (as `handout-<name>`): not elevated. Prints the status file the
+/// service wrote.
 pub fn print_status(backend: &str) -> Result<(), String> {
-    if !is_valid_backend(backend) {
+    let plain = backend.strip_prefix(crate::HANDOUT_ARM_PREFIX).unwrap_or(backend);
+    if !is_valid_backend(plain) {
         return Err(format!("`{backend}` is not a backend name"));
     }
     let (_, state) = roots()?;

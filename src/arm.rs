@@ -219,6 +219,13 @@ pub fn until_for(now: i64, minutes: u64, ceiling_minutes: u64) -> Result<i64, St
     Ok(now + (minutes as i64) * 60)
 }
 
+/// Whether an arm file for one target carries a nonce another target already holds, open or retired. `broker arm`
+/// writes a new nonce into each target's own file, so a nonce found in two files was copied, and only the target it was
+/// first seen for may honour it.
+pub fn known_elsewhere<'a>(nonce: &str, others: impl IntoIterator<Item = &'a ArmState>) -> bool {
+    others.into_iter().any(|s| s.knows(nonce))
+}
+
 /// The nonces retired so far, one per line in the service's ledger. A line that is not a nonce makes the whole ledger
 /// unreadable: the service then refuses every arm until the ledger is repaired, because a lost line could be a
 /// retired arm.
@@ -291,6 +298,22 @@ impl ArmState {
     /// When the open window ends, if one is open.
     pub fn until(&self) -> Option<i64> {
         self.active.as_ref().map(|(_, u)| *u)
+    }
+
+    /// The nonce of the open window, if one is open.
+    pub fn nonce(&self) -> Option<&str> {
+        self.active.as_ref().map(|(n, _)| n.as_str())
+    }
+
+    /// Whether `nonce` is this target's open window or one it retired.
+    pub fn knows(&self, nonce: &str) -> bool {
+        self.retired.contains(nonce) || self.nonce() == Some(nonce)
+    }
+
+    /// Records a nonce another target retired. Every target of one service shares one ledger, so a nonce retired
+    /// anywhere is never honoured here either.
+    pub fn note_retired(&mut self, nonce: &str) {
+        self.retired.insert(nonce.to_string());
     }
 
     fn retire(&mut self, nonce: &str, retired: &mut Vec<String>) {
@@ -560,6 +583,39 @@ mod tests {
             r#"{"backend":"telegram","mode":"write","until":"2023-11-14T22:13:20Z","arming":"available","changed":"2023-11-14T21:56:40Z"}"#
         );
         assert!(status_json("telegram", Mode::Read, None, "available", 0).contains(r#""until":null"#));
+    }
+
+    // Two targets, a backend's write window and a hand-out's window, each honour only their own file's nonce.
+    #[test]
+    fn an_arm_opens_one_target_and_a_nonce_is_honoured_only_where_it_was_written() {
+        let mut backend = ArmState::new(HashSet::new());
+        let mut handout = ArmState::new(HashSet::new());
+        // Arming the hand-out leaves the backend in read mode, and the reverse.
+        assert!(handout.on_arm(Some(&file(N1, 5000)), 1000, CEILING).end_session);
+        assert_eq!(handout.mode(), Mode::Write);
+        assert_eq!(backend.mode(), Mode::Read);
+        // The same nonce copied into the backend's file is known elsewhere, so the service never hands it to on_arm.
+        assert!(known_elsewhere(N1, [&handout]));
+        assert!(!known_elsewhere(N2, [&handout]));
+        backend.on_arm(Some(&file(N2, 5000)), 1000, CEILING);
+        assert_eq!(backend.mode(), Mode::Write);
+        assert_eq!(handout.nonce(), Some(N1));
+        // A disarm reaches every target; each retired nonce is noted in the other, and never comes back there either.
+        let a = handout.on_disarm();
+        let b = backend.on_disarm();
+        for n in &a.retired {
+            backend.note_retired(n);
+        }
+        for n in &b.retired {
+            handout.note_retired(n);
+        }
+        assert!(!backend.on_arm(Some(&file(N1, 5000)), 1100, CEILING).end_session);
+        assert!(!handout.on_arm(Some(&file(N2, 5000)), 1100, CEILING).end_session);
+        assert_eq!((backend.mode(), handout.mode()), (Mode::Read, Mode::Read));
+        // Each target clamps to its own ceiling: a short one for the hand-out.
+        let mut short = ArmState::new(HashSet::new());
+        short.on_arm(Some(&file("00000000000000000000000000000001", 1000 + CEILING)), 1000, 15 * 60);
+        assert_eq!(short.until(), Some(1000 + 15 * 60));
     }
 
     #[test]

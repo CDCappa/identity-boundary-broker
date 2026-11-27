@@ -175,6 +175,40 @@ appended, and it does not verify that signature. The digest you paste protects t
   into its launchers. Preparing the same version twice gives two different digests. Preparing an npm package or a
   bundle gives the same digest every time.
 
+## Give a stored value to a program that must hold it
+
+Some programs need the value itself, for example a command-line tool that reads a token from its environment. For
+them the broker keeps the value in its store and hands it to one program at a time. A conf of `kind = handout` names
+the stored value and the one variable the program receives it in:
+
+```
+kind = handout
+secret = EXAMPLE_TOKEN
+env = EXAMPLE_TOKEN
+armed = yes
+arm-ceiling-minutes = 15
+```
+
+The caller starts the program through `handout.exe`:
+
+```
+handout.exe --name <conf name> -- <program> [<arg>...]
+```
+
+- `handout.exe` checks that the broker's service owns the pipe before it sends anything. It then starts the program
+  with the variable added to its environment, and exits with the program's exit code.
+- `handout.exe` never prints the value and never writes it to a file. It exits with code 2 when it or the broker
+  refuses, and the program is not started.
+- With `armed = yes`, the value is handed out only while an administrator keeps an arm open with
+  `broker arm --handout <conf name> --minutes <m>`. The arm closes by itself after its minutes, which never exceed
+  `arm-ceiling-minutes`.
+- The service writes one line per request to `logs\handout.log` in its state folder. Each line holds the time, the conf
+  name, the client's process, the process that started it and its image, the program the client said it would start,
+  the arm's nonce, and `served` or the reason for the refusal. The value is never in it.
+
+Any process of the same user can read a running program's environment. So a value handed out this way is protected from
+other users and while no program holds it, but not from the user's other processes while the program runs.
+
 ## Uninstall
 
 In an administrator console, run this command from the extracted release folder:
@@ -194,5 +228,6 @@ folder is still in use. After a restart, run the same command again to delete th
 
 - The broker serves Google Workspace, but a release does not yet carry the OAuth client that lets you sign in with your
   own account.
+- The setup does not yet add a `kind = handout` conf. It enters through `broker backend add` from an install source.
 - The setup does not yet update or remove a server you added. A new version of a server outside the reviewed list
   cannot be added over the old one.

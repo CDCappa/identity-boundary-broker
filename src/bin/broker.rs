@@ -24,6 +24,10 @@
 //! `broker arm` opened a window, and every change of mode ends the live session, so the client reconnects in the new
 //! mode. The arm thread answers the user-defined controls 128 (read the arm files) and 129 (end every window), and the
 //! clock; `<state>\status\<backend>.json` shows the mode to the client user.
+//!
+//! A `kind = handout` conf has a pipe of its own namespace (the `handout` module): the service hands its one stored value
+//! to `handout.exe`, which starts one program with it. A conf with `armed = yes` hands out only while its own arm window
+//! is open, a target of the same arm thread with its own ceiling. Every request is one row in `logs\handout.log`.
 
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -39,7 +43,8 @@ use std::thread;
 
 use identity_boundary_broker::agent::{self, Binder, Connection, Signer};
 use identity_boundary_broker::clock::{iso, month, now};
-use identity_boundary_broker::config::{self, is_env_name, BackendConfig, Secret, SshAgentConfig};
+use identity_boundary_broker::config::{self, is_env_name, BackendConfig, HandoutConfig, Secret, SshAgentConfig};
+use identity_boundary_broker::handout;
 use identity_boundary_broker::hostkey::PinnedHosts;
 use identity_boundary_broker::seedkeys::{self, SeedEntry, SeedKeys};
 use identity_boundary_broker::framing::{read_line, Line};
@@ -49,8 +54,8 @@ use identity_boundary_broker::redact::{redact, withheld_by, withheld_values, MIN
 use identity_boundary_broker::arm::{self, ArmState, Mode, CONTROL_ARM, CONTROL_DISARM};
 use identity_boundary_broker::{armctl, contain, genkeys, install, rules, stage, tree};
 use identity_boundary_broker::{
-    account_sid, known_folder, pipe_path, service_account, sid_from_string, sid_to_string, system_path, token_user_sid,
-    wide, AGENT_CLIENT_GRANT, CLIENT_GRANT, NAME,
+    account_sid, handout_pipe_path, known_folder, pipe_path, service_account, sid_from_string, sid_to_string,
+    system_path, token_handle_user, token_user_sid, wide, AGENT_CLIENT_GRANT, CLIENT_GRANT, NAME,
 };
 use windows_sys::core::PWSTR;
 use windows_sys::Win32::Foundation::{
@@ -139,8 +144,10 @@ fn main() -> ExitCode {
         ["service", "grant-control"] => armctl::service_control_right(true),
         ["service", "revoke-control"] => armctl::service_control_right(false),
         ["arm", "--backend", b, "--minutes", m] => armctl::arm_backend(b, m),
+        ["arm", "--handout", h, "--minutes", m] => armctl::arm_handout(h, m),
         ["disarm"] => armctl::disarm(),
         ["status", "--backend", b] => armctl::print_status(b),
+        ["status", "--handout", h] => armctl::print_status(&armctl::handout_target(h)),
         ["uninstall"] => install::uninstall(false),
         ["uninstall", "--provider-revoked"] => install::uninstall(true),
         ["stage", out, "--backend", backend, "--python", pkg, "--python-sha256", hash, "--lock", lock, tail @ ..] => {
@@ -206,8 +213,11 @@ fn main() -> ExitCode {
             eprintln!("                               grant also creates the arm and status folders of the state tree");
             eprintln!("  broker arm --backend <name> --minutes <n>                (elevated, the install tree's copy)");
             eprintln!("                               sessions of <name> start in write mode until the window ends");
-            eprintln!("  broker disarm                every open write window ends now");
+            eprintln!("  broker arm --handout <name> --minutes <n>                (elevated, the install tree's copy)");
+            eprintln!("                               the hand-out <name> serves until its own window ends");
+            eprintln!("  broker disarm                every open window ends now, write windows and hand-outs alike");
             eprintln!("  broker status --backend <name>   the backend's mode and window, as the service wrote them");
+            eprintln!("  broker status --handout <name>   the same for an armed hand-out");
             eprintln!("  broker uninstall [--provider-revoked]                    (elevated)");
             eprintln!("  broker rules install --backend <name> --source <file> --sha256 <hash>   (elevated)");
             eprintln!("                               place <ProgramData>\\{}\\<name>.json, only once", rules::DIR_NAME);
@@ -235,7 +245,7 @@ fn install_root() -> Result<PathBuf, String> {
 fn check_config() -> ExitCode {
     let report = install_root().and_then(|root| config::load(&root).map(|c| (root, c)));
     match report {
-        Ok((root, (broker, backends, agents))) => {
+        Ok((root, (broker, backends, agents, handouts))) => {
             println!("install root: {}", root.display());
             println!("client: {}", broker.client_sid);
             for (name, b) in backends {
@@ -259,6 +269,14 @@ fn check_config() -> ExitCode {
                     println!("  generated key {} ({}), pinned by the service's ledger", g.store, g.comment);
                 }
                 println!("  host keys: {}, sessions: {}", a.host_keys.len(), a.max_sessions);
+            }
+            for (name, h) in handouts {
+                println!("{}: {}", handout_pipe_path(&name), config::HANDOUT_KIND);
+                println!("  hands out {} as {}", h.store, h.env);
+                match h.arm_ceiling_minutes {
+                    Some(c) => println!("  only while armed (ceiling {c} minutes)"),
+                    None => println!("  with no window"),
+                }
             }
             ExitCode::SUCCESS
         }
@@ -405,7 +423,7 @@ fn verify_state_tree(state: &Path, service: &[u8], backends: &[&str]) -> Result<
 
 fn start(stop: HANDLE) -> Result<Running, String> {
     let root = install_root()?;
-    let (broker, configs, agent_configs) = config::load(&root)?;
+    let (broker, configs, agent_configs, handout_configs) = config::load(&root)?;
 
     // The relay accepts only pipes owned by the broker's virtual account, so any other account refuses to start.
     let own = token_user_sid()?;
@@ -507,7 +525,11 @@ fn start(stop: HANDLE) -> Result<Running, String> {
             container,
         }));
     }
-    let arming = Arming::start(&backends, &state_dir()?, &own, &broker, Arc::clone(&log));
+    let handouts: Vec<Arc<Handout>> = handout_configs
+        .into_iter()
+        .map(|(name, cfg)| Arc::new(Handout { path: handout_pipe_path(&name), name, cfg, window: Mutex::new(None) }))
+        .collect();
+    let arming = Arming::start(&backends, &handouts, &state_dir()?, &own, &broker, Arc::clone(&log));
 
     // Every instance of every pipe is created before any is served, so a name held by someone else stops the
     // service before it has accepted a single client.
@@ -528,6 +550,14 @@ fn start(stop: HANDLE) -> Result<Running, String> {
             agent_instances.push((Arc::clone(a), pipe));
         }
     }
+    // A hand-out pipe takes the backend pipes' descriptor: owned by the service, the client user may read and write.
+    let mut handout_instances = Vec::new();
+    for h in &handouts {
+        for i in 0..HANDOUT_SESSIONS {
+            let pipe = create_instance(&h.path, &security, i, HANDOUT_SESSIONS)?;
+            handout_instances.push((Arc::clone(h), pipe));
+        }
+    }
 
     let sessions = Arc::new(AtomicU64::new(0));
     let stop = stop as usize;
@@ -541,6 +571,11 @@ fn start(stop: HANDLE) -> Result<Running, String> {
         let sessions = Arc::clone(&sessions);
         thread::spawn(move || serve_agent(&a, &pipe, stop as HANDLE, &log, &sessions));
     }
+    for (h, pipe) in handout_instances {
+        let log = Arc::clone(&log);
+        let ctx = HandoutContext { secrets: secrets_dir.clone(), client: client.clone() };
+        thread::spawn(move || serve_handout(&h, &pipe, stop as HANDLE, &log, &ctx));
+    }
     if let Some(arming) = arming {
         let (arm_event, disarm_event) = (ARM_EVENT.load(Ordering::SeqCst), DISARM_EVENT.load(Ordering::SeqCst));
         thread::spawn(move || arming.run(stop as HANDLE, arm_event as HANDLE, disarm_event as HANDLE));
@@ -548,7 +583,11 @@ fn start(stop: HANDLE) -> Result<Running, String> {
     let served = backends
         .iter()
         .map(|b| format!("{} ({} sessions)", b.path, b.cfg.max_sessions))
-        .chain(agents.iter().map(|a| format!("{} ({}, {} sessions)", a.path, config::SSH_AGENT_KIND, a.max_sessions)));
+        .chain(agents.iter().map(|a| format!("{} ({}, {} sessions)", a.path, config::SSH_AGENT_KIND, a.max_sessions)))
+        .chain(handouts.iter().map(|h| {
+            let window = if h.cfg.arm_ceiling_minutes.is_some() { ", armed only" } else { "" };
+            format!("{} ({}{window})", h.path, config::HANDOUT_KIND)
+        }));
     log.lifecycle(&format!("running: {}", served.collect::<Vec<_>>().join(", ")));
     Ok(Running { log })
 }
@@ -1218,6 +1257,11 @@ impl Log {
         );
     }
 
+    /// One row per hand-out request, served or refused, in `handout.log`.
+    fn handout(&self, r: &handout::Row) {
+        self.append("handout.log", &handout::row_json(r));
+    }
+
     fn stderr(&self, backend: &str, session: u64, line: &str) {
         let t = now();
         self.append(&format!("{backend}-stderr-{}.log", month(t)), &format!("{} session {session} {line}", iso(t)));
@@ -1616,12 +1660,262 @@ fn pump_stderr(b: &Backend, session: u64, stderr: impl Read, log: &Log) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// Hand-outs (the `handout` module holds the wire format and the row)
+
+/// Instances per hand-out pipe. A request is one short exchange, so a few cover callers that start at once.
+const HANDOUT_SESSIONS: usize = 4;
+
+/// One `kind = handout` conf as the service serves it.
+struct Handout {
+    name: String,
+    path: String,
+    cfg: HandoutConfig,
+    /// For a conf with `armed = yes`: the open window's nonce and end, set only by the arm thread. `None`: disarmed.
+    window: Mutex<Option<(String, i64)>>,
+}
+
+/// What every hand-out thread shares: the store and the one user whose processes may ask.
+struct HandoutContext {
+    secrets: PathBuf,
+    client: Vec<u8>,
+}
+
+fn serve_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: &HandoutContext) {
+    loop {
+        match pipe.connect(stop) {
+            Connect::Stop => return,
+            Connect::Failed(e) => {
+                if e != ERROR_NO_DATA {
+                    log.lifecycle(&format!("{}: waiting for a client failed (error {e})", h.path));
+                }
+                pipe.disconnect();
+                if unsafe { WaitForSingleObject(stop, 1_000) } == WAIT_OBJECT_0 {
+                    return;
+                }
+            }
+            Connect::Client => {
+                handle_handout(h, pipe, stop, log, ctx);
+                pipe.disconnect();
+            }
+        }
+    }
+}
+
+/// One request: who asked, what they said they would start, whether the window allows it, and the value or the
+/// refusal. Exactly one row is written whatever happens, and the value never reaches it.
+fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: &HandoutContext) {
+    let client_pid = pipe.client_pid();
+    let parent = client_pid.and_then(parent_of);
+    let (parent_pid, parent_image) = match &parent {
+        Some((p, image)) => (Some(*p), image.as_deref()),
+        None => (None, None),
+    };
+    let mut reported: Option<String> = None;
+    let mut nonce: Option<String> = None;
+    let outcome = (|| -> Result<(), String> {
+        // The pipe's DACL already admits only the client user and SYSTEM; this names the refusal in a row.
+        let user = pipe_client_user(pipe)?;
+        if unsafe { EqualSid(user.as_ptr() as *mut c_void, ctx.client.as_ptr() as *mut c_void) } == 0 {
+            return Err(format!("the client runs as {}, not as the install's client user", sid_to_string(&user)));
+        }
+        let line = read_request_line(pipe, stop)?;
+        reported = Some(handout::parse_request(&line)?);
+        if h.cfg.arm_ceiling_minutes.is_some() {
+            let window = h.window.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match window {
+                // The end is checked here too, so a request between the clock's ticks never outlives the window.
+                Some((n, until)) if now() < until => nonce = Some(n),
+                _ => return Err("disarmed or expired".into()),
+            }
+        }
+        let mut value = load_secret_raw(&ctx.secrets, &h.cfg.store).map_err(|e| format!("the stored value cannot be read: {e}"))?;
+        let sent = (|| {
+            if value.is_empty() || value.len() > handout::VALUE_MAX {
+                return Err(format!("the stored value's length {} is outside 1..={}", value.len(), handout::VALUE_MAX));
+            }
+            let header = handout::served_header(&h.cfg.env, value.len());
+            match pipe.write_all(header.as_bytes(), stop).and_then(|ok| if ok { pipe.write_all(&value, stop) } else { Ok(false) }) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("the service stopped before the value was sent".to_string()),
+                Err(e) => Err(format!("writing to the client failed (error {e})")),
+            }
+        })();
+        value.fill(0);
+        sent
+    })();
+    let outcome_text = match &outcome {
+        Ok(()) => "served".to_string(),
+        Err(why) => {
+            // The refusal goes to the client too; a write that fails here changes nothing in the row.
+            let _ = pipe.write_all(handout::refused_line(why).as_bytes(), stop);
+            why.clone()
+        }
+    };
+    log.handout(&handout::Row {
+        ts: now(),
+        name: &h.name,
+        client_pid,
+        parent_pid,
+        parent_image,
+        reported_program: reported.as_deref(),
+        nonce: nonce.as_deref(),
+        outcome: &outcome_text,
+    });
+    // A disconnect discards what the client has not read yet, so the instance waits for the client to close first.
+    wait_for_close(pipe, stop);
+}
+
+/// Reads the request line, newline removed: at most `handout::REQUEST_MAX` bytes, then a newline, then nothing.
+fn read_request_line(pipe: &ServerPipe, stop: HANDLE) -> Result<Vec<u8>, String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match pipe.io(byte.as_mut_ptr(), 1, false, stop) {
+            Ok(Some(1)) if byte[0] == b'\n' => return Ok(line),
+            Ok(Some(1)) => {
+                if line.len() == handout::REQUEST_MAX {
+                    return Err("the request line is too long".into());
+                }
+                line.push(byte[0]);
+            }
+            Ok(Some(_)) => return Err("the client closed before its request ended".into()),
+            Ok(None) => return Err("the service is stopping".into()),
+            Err(e) => return Err(format!("reading the request failed (error {e})")),
+        }
+    }
+}
+
+/// Reads and discards until the client closes its end, the service stops, or the client has sent a bound's worth.
+fn wait_for_close(pipe: &ServerPipe, stop: HANDLE) {
+    let mut buf = vec![0u8; 4096];
+    let mut extra = 0usize;
+    while let Ok(Some(n)) = pipe.io(buf.as_mut_ptr(), buf.len(), false, stop) {
+        if n == 0 {
+            return;
+        }
+        extra += n;
+        if extra > handout::REQUEST_MAX {
+            return;
+        }
+    }
+}
+
+/// The user of the process at the other end of `pipe`, read from its token at the identification level the client
+/// opened with. The thread stops impersonating before anything else, and a thread that cannot stop ends the process:
+/// it would otherwise go on acting as the client.
+fn pipe_client_user(pipe: &ServerPipe) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    unsafe {
+        if ImpersonateNamedPipeClient(pipe.0) == 0 {
+            return Err(format!("cannot read the client's identity (error {})", GetLastError()));
+        }
+        let mut token: HANDLE = null_mut();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+        let err = GetLastError();
+        if RevertToSelf() == 0 {
+            std::process::abort();
+        }
+        if opened == 0 {
+            return Err(format!("cannot open the client's token (error {err})"));
+        }
+        let user = token_handle_user(token);
+        CloseHandle(token);
+        user
+    }
+}
+
+/// The parent of process `pid`, and its image when this account may read it (the full path, else the snapshot's file
+/// name). Read from a process snapshot, which needs no right on either process. A parent that exited and whose number
+/// was reused reads as that newer process; the row is what the snapshot saw.
+fn parent_of(pid: u32) -> Option<(u32, Option<String>)> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut entries: Vec<(u32, u32, String)> = Vec::new();
+        let mut more = Process32FirstW(snap, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            entries.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&entry.szExeFile[..len])));
+            more = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+        let parent = entries.iter().find(|(p, _, _)| *p == pid).map(|(_, parent, _)| *parent)?;
+        let file = entries.iter().find(|(p, _, _)| *p == parent).map(|(_, _, name)| name.clone());
+        Some((parent, full_image(parent).or(file)))
+    }
+}
+
+/// The full image path of `pid`, when this account may open it for limited query.
+fn full_image(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// A stored value as its bytes, decrypted; the caller zeroes them.
+fn load_secret_raw(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let path = dir.join(format!("{name}.dpapi"));
+    let blob = fs::read(&path).map_err(|e| format!("secret {name}: {} ({e})", path.display()))?;
+    dpapi(&blob, false).map_err(|e| format!("secret {name}: CryptUnprotectData failed (error {e})"))
+}
+
+// ----------------------------------------------------------------------------------------------------------------
 // The write window (the `arm` module holds its rules, `armctl` its files)
 
-/// One backend that can be armed, and its arm state.
+/// What an arm window opens: a backend's write mode, or a hand-out.
+enum ArmTarget {
+    Backend(Arc<Backend>),
+    Handout(Arc<Handout>),
+}
+
+/// One target that can be armed: the name of its arm and status files (the backend's name, or `handout-<name>`), its
+/// own ceiling, and its arm state.
 struct Armable {
-    backend: Arc<Backend>,
+    name: String,
+    label: String,
+    ceiling_secs: i64,
+    target: ArmTarget,
     state: ArmState,
+}
+
+impl Armable {
+    fn backend(backend: Arc<Backend>, ceiling_secs: i64, retired: &std::collections::HashSet<String>) -> Armable {
+        Armable {
+            name: backend.name.clone(),
+            label: backend.path.clone(),
+            ceiling_secs,
+            target: ArmTarget::Backend(backend),
+            state: ArmState::new(retired.clone()),
+        }
+    }
+
+    fn handout(h: Arc<Handout>, ceiling_secs: i64, retired: &std::collections::HashSet<String>) -> Armable {
+        Armable {
+            name: armctl::handout_target(&h.name),
+            label: h.path.clone(),
+            ceiling_secs,
+            target: ArmTarget::Handout(h),
+            state: ArmState::new(retired.clone()),
+        }
+    }
 }
 
 /// The arm thread's state. `unavailable` is why arming is refused for the rest of this run: a folder missing or not as
@@ -1631,18 +1925,26 @@ struct Arming {
     arm_dir: PathBuf,
     status_dir: Option<PathBuf>,
     ledger: PathBuf,
-    ceiling_secs: i64,
     unavailable: Option<String>,
     items: Vec<Armable>,
     log: Arc<Log>,
 }
 
 impl Arming {
-    /// `None` when no backend can be armed. Otherwise judges the two folders, reads the ledger, retires every arm file
-    /// it finds unhonoured (a start always ends a write window) and writes each backend's status.
-    fn start(backends: &[Arc<Backend>], state: &Path, service: &[u8], broker: &config::BrokerConfig, log: Arc<Log>) -> Option<Arming> {
+    /// `None` when nothing can be armed. Otherwise judges the two folders, reads the ledger, retires every arm file it
+    /// finds unhonoured (a start always ends every window) and writes each target's status. A backend's window is
+    /// clamped to the broker's ceiling, a hand-out's to its own conf's.
+    fn start(
+        backends: &[Arc<Backend>],
+        handouts: &[Arc<Handout>],
+        state: &Path,
+        service: &[u8],
+        broker: &config::BrokerConfig,
+        log: Arc<Log>,
+    ) -> Option<Arming> {
         let armable: Vec<_> = backends.iter().filter(|b| b.env_write.is_some()).cloned().collect();
-        if armable.is_empty() {
+        let armed_handouts: Vec<_> = handouts.iter().filter(|h| h.cfg.arm_ceiling_minutes.is_some()).cloned().collect();
+        if armable.is_empty() && armed_handouts.is_empty() {
             return None;
         }
         let service = sid_to_string(service);
@@ -1669,20 +1971,21 @@ impl Arming {
                 Default::default()
             }
         };
-        let mut arming = Arming {
-            arm_dir,
-            status_dir,
-            ledger,
-            ceiling_secs: broker.arm_ceiling_minutes as i64 * 60,
-            unavailable,
-            items: armable.into_iter().map(|backend| Armable { backend, state: ArmState::new(retired.clone()) }).collect(),
-            log,
-        };
+        let backend_ceiling = broker.arm_ceiling_minutes as i64 * 60;
+        let items = armable
+            .into_iter()
+            .map(|b| Armable::backend(b, backend_ceiling, &retired))
+            .chain(armed_handouts.into_iter().map(|h| {
+                let ceiling = h.cfg.arm_ceiling_minutes.unwrap_or(0) as i64 * 60;
+                Armable::handout(h, ceiling, &retired)
+            }))
+            .collect();
+        let mut arming = Arming { arm_dir, status_dir, ledger, unavailable, items, log };
         for i in 0..arming.items.len() {
             let step = if arming.unavailable.is_some() {
                 None
             } else {
-                match armctl::read_arm_file(&arming.arm_dir, &arming.items[i].backend.name) {
+                match armctl::read_arm_file(&arming.arm_dir, &arming.items[i].name) {
                     Ok(file) => Some(arming.items[i].state.on_start(file.as_ref())),
                     Err(e) => {
                         arming.log.lifecycle(&format!("arming: {e}; nothing to retire"));
@@ -1692,36 +1995,52 @@ impl Arming {
             };
             arming.apply(i, step.unwrap_or_else(|| arm::Step { end_session: false, retired: Vec::new(), note: String::new() }), true);
         }
-        let names: Vec<&str> = arming.items.iter().map(|a| a.backend.name.as_str()).collect();
+        let names: Vec<String> =
+            arming.items.iter().map(|a| format!("{} (ceiling {} minutes)", a.name, a.ceiling_secs / 60)).collect();
         match &arming.unavailable {
             None => arming.log.lifecycle(&format!(
-                "arming: available for {} (ceiling {} minutes); every backend starts in read mode",
-                names.join(", "),
-                broker.arm_ceiling_minutes
+                "arming: available for {}; every target starts disarmed",
+                names.join(", ")
             )),
             Some(why) => arming.log.lifecycle(&format!("arming: UNAVAILABLE for {} ({why})", names.join(", "))),
         }
         Some(arming)
     }
 
-    /// Records the step's retirements, sets the backend's mode, ends its live session when the mode changed, and
-    /// rewrites its status when something happened (`always` at start).
+    /// Records the step's retirements (in the one ledger and in every other target's memory of it), sets the target's
+    /// mode (a backend's gate, a hand-out's window), ends a backend's live session when the mode changed, and rewrites
+    /// the target's status when something happened (`always` at start).
     fn apply(&mut self, i: usize, step: arm::Step, always: bool) {
         if let Err(e) = armctl::append_ledger(&self.ledger, &step.retired) {
             self.log.lifecycle(&format!("arming: a retirement could not be recorded ({e}); arming is refused until a restart"));
             self.unavailable.get_or_insert(format!("the ledger could not be written: {e}"));
         }
-        let item = &self.items[i];
-        let mode = item.state.mode();
-        let ended = {
-            let mut gate = item.backend.gate.lock().unwrap_or_else(|e| e.into_inner());
-            gate.write = mode == Mode::Write;
-            if step.end_session {
-                for (_, done) in &gate.live {
-                    done.set();
+        for (j, other) in self.items.iter_mut().enumerate() {
+            if j != i {
+                for n in &step.retired {
+                    other.state.note_retired(n);
                 }
             }
-            if step.end_session { gate.live.len() } else { 0 }
+        }
+        let item = &self.items[i];
+        let mode = item.state.mode();
+        let ended = match &item.target {
+            ArmTarget::Backend(backend) => {
+                let mut gate = backend.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.write = mode == Mode::Write;
+                if step.end_session {
+                    for (_, done) in &gate.live {
+                        done.set();
+                    }
+                }
+                if step.end_session { gate.live.len() } else { 0 }
+            }
+            // A hand-out holds no session: each request is answered whole and closed, so only the window changes.
+            ArmTarget::Handout(h) => {
+                let window = item.state.nonce().zip(item.state.until()).map(|(n, u)| (n.to_string(), u));
+                *h.window.lock().unwrap_or_else(|e| e.into_inner()) = window;
+                0
+            }
         };
         // A step that changed nothing writes nothing: any user process may send 128 and 129 in a loop, and a line per
         // no-op would let it grow the log without bound.
@@ -1730,15 +2049,15 @@ impl Arming {
             return;
         }
         if changed {
-            self.log.lifecycle(&format!("{}: {}; {ended} live session(s) ended", item.backend.path, step.note));
+            self.log.lifecycle(&format!("{}: {}; {ended} live session(s) ended", item.label, step.note));
         }
         if let Some(dir) = &self.status_dir {
             let arming = match &self.unavailable {
                 None => "available".to_string(),
                 Some(why) => format!("unavailable: {why}"),
             };
-            let json = arm::status_json(&item.backend.name, mode, item.state.until(), &arming, now());
-            if let Err(e) = armctl::write_status(dir, &item.backend.name, &json) {
+            let json = arm::status_json(&item.name, mode, item.state.until(), &arming, now());
+            if let Err(e) = armctl::write_status(dir, &item.name, &json) {
                 self.log.lifecycle(&format!("arming: the status could not be written ({e})"));
             }
         }
@@ -1773,14 +2092,18 @@ impl Arming {
                     Signal::Arm => match &self.unavailable {
                         Some(_) => arm::Step { end_session: false, retired: Vec::new(), note: String::new() },
                         None => {
-                            let file = match armctl::read_arm_file(&self.arm_dir, &self.items[i].backend.name) {
+                            let file = match armctl::read_arm_file(&self.arm_dir, &self.items[i].name) {
                                 Ok(f) => f,
                                 Err(e) => {
                                     self.log.lifecycle(&format!("arming: {e}"));
                                     None
                                 }
                             };
-                            let ceiling = self.ceiling_secs;
+                            // A nonce another target holds was copied into this file, so it arms nothing here. Silent,
+                            // as any other no-op: a user can send 128 in a loop.
+                            let others = self.items.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| &a.state);
+                            let file = file.filter(|f| !arm::known_elsewhere(&f.nonce, others));
+                            let ceiling = self.items[i].ceiling_secs;
                             self.items[i].state.on_arm(file.as_ref(), t, ceiling)
                         }
                     },
@@ -1834,13 +2157,13 @@ mod arming_tests {
             cwd: dir.clone(),
             container: None,
         });
+        let ceiling = 120 * 60;
         let mut arming = Arming {
             arm_dir: dir.join("arm"),
             status_dir: Some(dir.join("status")),
             ledger: dir.join("arm-ledger"),
-            ceiling_secs: 120 * 60,
             unavailable: None,
-            items: vec![Armable { backend: Arc::clone(&backend), state: ArmState::new(Default::default()) }],
+            items: vec![Armable::backend(Arc::clone(&backend), ceiling, &Default::default())],
             log: Arc::new(Log::new(dir.clone())),
         };
         let status = || fs::read_to_string(dir.join("status").join("telegram.json")).unwrap_or_default();
@@ -1855,7 +2178,7 @@ mod arming_tests {
 
         // An arm ends the read session; the gate now hands write to new sessions.
         let f1 = arm::ArmFile { until: t + 600, nonce: N1.into() };
-        let step = arming.items[0].state.on_arm(Some(&f1), t, arming.ceiling_secs);
+        let step = arming.items[0].state.on_arm(Some(&f1), t, ceiling);
         arming.apply(0, step, false);
         assert!(is_set(&s1));
         assert!(backend.gate.lock().unwrap().write);
@@ -1864,7 +2187,7 @@ mod arming_tests {
 
         // Arm 2: a 128 that finds the same arm file leaves the write session up.
         let s2 = live(&backend, 2);
-        let step = arming.items[0].state.on_arm(Some(&f1), t + 1, arming.ceiling_secs);
+        let step = arming.items[0].state.on_arm(Some(&f1), t + 1, ceiling);
         arming.apply(0, step, false);
         assert!(!is_set(&s2));
 
@@ -1876,7 +2199,7 @@ mod arming_tests {
         assert!(!backend.gate.lock().unwrap().write);
         backend.gate.lock().unwrap().live.clear();
         let s3 = live(&backend, 3);
-        let step = arming.items[0].state.on_arm(Some(&f1), t + 2, arming.ceiling_secs);
+        let step = arming.items[0].state.on_arm(Some(&f1), t + 2, ceiling);
         arming.apply(0, step, false);
         assert!(!is_set(&s3));
         assert!(!backend.gate.lock().unwrap().write);
@@ -1884,7 +2207,7 @@ mod arming_tests {
 
         // Arm 4: a new arm, its expiry, then a 128 with that file stays read.
         let f2 = arm::ArmFile { until: t + 10, nonce: N2.into() };
-        let step = arming.items[0].state.on_arm(Some(&f2), t + 3, arming.ceiling_secs);
+        let step = arming.items[0].state.on_arm(Some(&f2), t + 3, ceiling);
         arming.apply(0, step, false);
         assert!(is_set(&s3));
         backend.gate.lock().unwrap().live.clear();
@@ -1895,7 +2218,7 @@ mod arming_tests {
         assert_eq!(ledger().lines().collect::<Vec<_>>(), [N1, N2]);
         backend.gate.lock().unwrap().live.clear();
         let s5 = live(&backend, 5);
-        let step = arming.items[0].state.on_arm(Some(&f2), t + 4, arming.ceiling_secs);
+        let step = arming.items[0].state.on_arm(Some(&f2), t + 4, ceiling);
         arming.apply(0, step, false);
         assert!(!is_set(&s5));
         assert!(!backend.gate.lock().unwrap().write);
@@ -1907,13 +2230,81 @@ mod arming_tests {
         // A ledger that cannot be written makes arming unavailable, and the status says so.
         arming.ledger = dir.join("no-such-folder").join("arm-ledger");
         let f3 = arm::ArmFile { until: t + 600, nonce: "00000000000000000000000000000003".into() };
-        let step = arming.items[0].state.on_arm(Some(&f3), t + 5, arming.ceiling_secs);
+        let step = arming.items[0].state.on_arm(Some(&f3), t + 5, ceiling);
         arming.apply(0, step, false);
         let step = arming.items[0].state.on_disarm();
         arming.apply(0, step, false);
         assert!(arming.unavailable.is_some());
         assert!(status().contains("unavailable"), "{}", status());
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A backend's write window and a hand-out's window are separate targets of one arm thread: each opens only itself,
+    // a nonce copied from one file to the other arms nothing, a disarm ends both, and the hand-out clamps to its own
+    // ceiling.
+    #[test]
+    fn a_handout_window_opens_only_itself_and_clamps_to_its_own_ceiling() {
+        let dir = std::env::temp_dir().join(format!("arming-handout-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("status")).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let cfg = config::parse_backend(
+            &format!("program = {root}\\x.exe\nenv = MODE=read\nmax-sessions = 1\narmed-env = MODE=write\n"),
+            &dir,
+        )
+        .unwrap();
+        let backend = Arc::new(Backend {
+            name: "telegram".into(),
+            path: pipe_path("telegram"),
+            env: vec![("MODE".into(), "read".into())],
+            env_write: Some(vec![("MODE".into(), "write".into())]),
+            cfg,
+            gate: Mutex::new(Gate::default()),
+            secret_values: Vec::new(),
+            cwd: dir.clone(),
+            container: None,
+        });
+        let hcfg = config::parse_handout("kind = handout\nsecret = TOKEN_STORE\nenv = TOKEN\narmed = yes\narm-ceiling-minutes = 15\n").unwrap();
+        let handout = Arc::new(Handout { name: "token".into(), path: handout_pipe_path("token"), cfg: hcfg, window: Mutex::new(None) });
+        let retired = Default::default();
+        let mut arming = Arming {
+            arm_dir: dir.join("arm"),
+            status_dir: Some(dir.join("status")),
+            ledger: dir.join("arm-ledger"),
+            unavailable: None,
+            items: vec![
+                Armable::backend(Arc::clone(&backend), 120 * 60, &retired),
+                Armable::handout(Arc::clone(&handout), 15 * 60, &retired),
+            ],
+            log: Arc::new(Log::new(dir.clone())),
+        };
+        assert_eq!(arming.items[1].name, "handout-token");
+        let t = now();
+        // Arming the hand-out, with a window longer than its ceiling: clamped to 15 minutes; the backend stays read.
+        let f = arm::ArmFile { until: t + 3600, nonce: N1.into() };
+        let handout_ceiling = arming.items[1].ceiling_secs;
+        let step = arming.items[1].state.on_arm(Some(&f), t, handout_ceiling);
+        arming.apply(1, step, false);
+        assert_eq!(*handout.window.lock().unwrap(), Some((N1.to_string(), t + 15 * 60)));
+        assert!(!backend.gate.lock().unwrap().write);
+        assert!(fs::read_to_string(dir.join(r"status\handout-token.json")).unwrap().contains(r#""mode":"write""#));
+        // The same nonce in the backend's file is known elsewhere, so the service hands the backend no file.
+        assert!(arm::known_elsewhere(N1, [&arming.items[1].state]));
+        // A disarm ends the hand-out's window, and its nonce is retired in the backend's memory too.
+        let step = arming.items[1].state.on_disarm();
+        arming.apply(1, step, false);
+        assert_eq!(*handout.window.lock().unwrap(), None);
+        assert!(arming.items[0].state.knows(N1));
+        let step = arming.items[0].state.on_arm(Some(&f), t + 1, 120 * 60);
+        assert!(!step.end_session);
+        assert!(!backend.gate.lock().unwrap().write);
+        // Arming the backend leaves the hand-out disarmed.
+        let g = arm::ArmFile { until: t + 600, nonce: N2.into() };
+        let step = arming.items[0].state.on_arm(Some(&g), t + 2, 120 * 60);
+        arming.apply(0, step, false);
+        assert!(backend.gate.lock().unwrap().write);
+        assert_eq!(*handout.window.lock().unwrap(), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -2197,5 +2588,88 @@ mod tests {
     fn the_client_grant_never_lets_a_client_create_an_instance() {
         use windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA;
         assert_eq!(CLIENT_GRANT & FILE_APPEND_DATA, 0);
+    }
+
+    /// One request against `handle_handout` in process, through a real pipe with the backend pipes' client grant and
+    /// the client's own exchange. Returns what the client received.
+    fn handout_once(tag: &str, h: &Handout, ctx: &HandoutContext, log: &Log) -> identity_boundary_broker::handout::Answer {
+        let stop = Event::manual().unwrap();
+        let (path, pipe) = pipe_with_client_grant(tag, CLIENT_GRANT);
+        let stop_handle = stop.0 as usize;
+        thread::scope(|s| {
+            s.spawn(|| {
+                let stop = stop_handle as HANDLE;
+                assert!(matches!(pipe.connect(stop), Connect::Client));
+                handle_handout(h, &pipe, stop, log, ctx);
+                pipe.disconnect();
+            });
+            let client = identity_boundary_broker::client::Pipe::open(&path).unwrap();
+            let answer = identity_boundary_broker::handout::exchange(&client, r"C:\Tools\reported-program.exe").unwrap();
+            drop(client);
+            answer
+        })
+    }
+
+    #[test]
+    fn a_handout_serves_its_one_value_refuses_outside_its_window_and_never_logs_the_value() {
+        use identity_boundary_broker::handout::Answer;
+        let root = std::env::temp_dir().join(format!("{NAME}-handout-arm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (secrets, logs) = (root.join("secrets"), root.join("logs"));
+        fs::create_dir_all(&secrets).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let value = b"HANDOUT-VALUE-MARKER-0123456789";
+        fs::write(secrets.join("TOKEN_STORE.dpapi"), dpapi(value, true).unwrap()).unwrap();
+        let log = Log::new(logs.clone());
+        let me = token_user_sid().unwrap();
+        let ctx = HandoutContext { secrets: secrets.clone(), client: me.clone() };
+        let armed = config::parse_handout("kind = handout\nsecret = TOKEN_STORE\nenv = TOKEN\narmed = yes\narm-ceiling-minutes = 15\n").unwrap();
+        let h = Handout { name: "token".into(), path: handout_pipe_path("token"), cfg: armed, window: Mutex::new(None) };
+
+        // Disarmed: refused, and the row names the reason.
+        assert!(matches!(handout_once("disarmed", &h, &ctx, &log), Answer::Refused(r) if r.contains("disarmed")));
+        // Armed: served, with the conf's variable, and the row carries the window's nonce.
+        const N: &str = "0123456789abcdef0123456789abcdef";
+        *h.window.lock().unwrap() = Some((N.into(), now() + 600));
+        match handout_once("armed", &h, &ctx, &log) {
+            Answer::Served { env, value: mut got } => {
+                assert_eq!(env, "TOKEN");
+                assert_eq!(got.as_slice(), value.as_slice());
+                got.fill(0);
+            }
+            Answer::Refused(r) => panic!("refused while armed: {r}"),
+        }
+        // A window whose end passed between the clock's ticks: refused.
+        *h.window.lock().unwrap() = Some((N.into(), now() - 1));
+        assert!(matches!(handout_once("expired", &h, &ctx, &log), Answer::Refused(r) if r.contains("expired")));
+        // Another client user: refused, though the pipe admitted the open.
+        let other = HandoutContext { secrets: secrets.clone(), client: sid_from_string(SYSTEM_SID).unwrap() };
+        *h.window.lock().unwrap() = Some((N.into(), now() + 600));
+        assert!(matches!(handout_once("wrong-user", &h, &other, &log), Answer::Refused(r) if r.contains("client user")));
+        // A stored value that is gone: refused.
+        let plain = Handout {
+            name: "gone".into(),
+            path: handout_pipe_path("gone"),
+            cfg: config::parse_handout("kind = handout\nsecret = GONE_STORE\nenv = GONE\n").unwrap(),
+            window: Mutex::new(None),
+        };
+        assert!(matches!(handout_once("gone", &plain, &ctx, &log), Answer::Refused(r) if r.contains("cannot be read")));
+
+        let rows = fs::read_to_string(logs.join("handout.log")).unwrap();
+        let rows: Vec<&str> = rows.lines().collect();
+        assert_eq!(rows.len(), 5, "one row per request: {rows:?}");
+        assert!(rows[0].contains(r#""outcome":"disarmed or expired""#) && rows[0].contains(r#""nonce":"-""#));
+        assert!(rows[1].contains(r#""outcome":"served""#) && rows[1].contains(&format!(r#""nonce":"{N}""#)));
+        assert!(rows[1].contains(&format!(r#""client_pid":{}"#, std::process::id())));
+        assert!(rows[1].contains(r#""program_reported_by_client":"C:\\Tools\\reported-program.exe""#));
+        // The client here is this test process, so its parent is whatever started the test binary.
+        assert!(!rows[1].contains(r#""parent_pid":null"#), "{}", rows[1]);
+        assert!(rows[3].contains("client user"));
+        assert!(rows[4].contains("cannot be read") && rows[4].contains(r#""name":"gone""#));
+        // The value is in no row; the positive control shows the scan finds it where it is.
+        let all = fs::read(logs.join("handout.log")).unwrap();
+        assert!(!holds(&all, value), "the value reached the log");
+        assert!(holds(&[b"x".as_slice(), value, b"y"].concat(), value));
+        let _ = fs::remove_dir_all(&root);
     }
 }

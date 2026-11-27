@@ -382,6 +382,87 @@ impl SshAgentConfig {
     }
 }
 
+/// The `kind` value of a conf that hands one stored value to a program the caller starts (the `handout` module).
+pub const HANDOUT_KIND: &str = "handout";
+
+/// `<root>\backends\<name>.conf` with `kind = handout`:
+///
+/// ```text
+/// kind = handout
+/// secret = STORED_NAME          # the one stored value this conf hands out
+/// env = VARIABLE                # the one variable the started program receives it in
+/// armed = yes                   # optional: handed out only while an elevated `broker arm --handout` window is open
+/// arm-ceiling-minutes = 15      # required with `armed = yes`: the longest window that arm may open
+/// ```
+///
+/// The conf is the signed policy: a stored name is handed out only when one `kind = handout` conf names it, and the
+/// variable comes from here, never from the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoutConfig {
+    pub store: String,
+    pub env: String,
+    /// `Some(ceiling in minutes)` when the value is handed out only inside an arm window.
+    pub arm_ceiling_minutes: Option<u64>,
+}
+
+pub fn parse_handout(text: &str) -> Result<HandoutConfig, String> {
+    let (mut kind, mut store, mut env, mut armed, mut ceiling) = (false, None, None, None, None);
+    for (n, kv) in lines(text) {
+        let (k, v) = kv?;
+        match k {
+            "kind" => {
+                if kind || v != HANDOUT_KIND {
+                    return Err(format!("line {n}: kind must be given once, as {HANDOUT_KIND}"));
+                }
+                kind = true;
+            }
+            "secret" => {
+                if store.is_some() {
+                    return Err(format!("line {n}: a {HANDOUT_KIND} conf hands out one secret"));
+                }
+                if !is_env_name(v) {
+                    return Err(format!("line {n}: `{v}` is not a stored name"));
+                }
+                store = Some(v.to_string());
+            }
+            "env" => {
+                if env.is_some() {
+                    return Err(format!("line {n}: env given twice"));
+                }
+                if !is_env_name(v) || is_built(v) {
+                    return Err(format!("line {n}: `{v}` is not a variable the started program may receive"));
+                }
+                env = Some(v.to_string());
+            }
+            "armed" => {
+                if armed.is_some() || v != "yes" {
+                    return Err(format!("line {n}: armed is given once, as yes"));
+                }
+                armed = Some(());
+            }
+            "arm-ceiling-minutes" => {
+                if ceiling.is_some() {
+                    return Err(format!("line {n}: arm-ceiling-minutes given twice"));
+                }
+                ceiling = Some(number(n, k, v, crate::arm::MAX_CEILING_MINUTES as usize)? as u64);
+            }
+            _ => return Err(format!("line {n}: `{k}` is not a key of a {HANDOUT_KIND} conf")),
+        }
+    }
+    if !kind {
+        return Err(format!("kind = {HANDOUT_KIND} is missing"));
+    }
+    let store = store.ok_or("secret is missing")?;
+    let env = env.ok_or("env is missing")?;
+    let arm_ceiling_minutes = match (armed, ceiling) {
+        (Some(()), Some(c)) => Some(c),
+        (Some(()), None) => return Err("armed = yes needs arm-ceiling-minutes".into()),
+        (None, Some(_)) => return Err("arm-ceiling-minutes without armed = yes arms nothing".into()),
+        (None, None) => None,
+    };
+    Ok(HandoutConfig { store, env, arm_ceiling_minutes })
+}
+
 /// The `kind` a backend file declares, or `None` when it has no `kind` line (an MCP backend).
 pub fn kind_of(text: &str) -> Result<Option<String>, String> {
     let mut kind = None;
@@ -578,12 +659,13 @@ fn names_in(dir: &Path) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// What an install tree configures: the broker, its MCP backends, and its `ssh-agent` backends.
-pub type Loaded = (BrokerConfig, Vec<(String, BackendConfig)>, Vec<(String, SshAgentConfig)>);
+/// What an install tree configures: the broker, its MCP backends, its `ssh-agent` backends and its `handout` confs.
+pub type Loaded =
+    (BrokerConfig, Vec<(String, BackendConfig)>, Vec<(String, SshAgentConfig)>, Vec<(String, HandoutConfig)>);
 
 /// Reads `broker.conf` and every `backends\<backend>.conf`. Besides those, `backends\` may hold only a
 /// `<backend>.json` and a `<backend>` folder per configured MCP backend; anything else is an error, and an `ssh-agent`
-/// backend has neither.
+/// backend or a `handout` conf has neither. Two `handout` confs never name the same stored value.
 pub fn load(root: &Path) -> Result<Loaded, String> {
     let broker_file = root.join("broker.conf");
     let text = fs::read_to_string(&broker_file).map_err(|e| format!("{}: {e}", broker_file.display()))?;
@@ -617,6 +699,7 @@ pub fn load(root: &Path) -> Result<Loaded, String> {
     }
     let mut backends = Vec::new();
     let mut agents = Vec::new();
+    let mut handouts: Vec<(String, HandoutConfig)> = Vec::new();
     for (name, path) in confs {
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         match kind_of(&text).map_err(|e| format!("{}: {e}", path.display()))?.as_deref() {
@@ -627,6 +710,18 @@ pub fn load(root: &Path) -> Result<Loaded, String> {
                     return Err(format!("{}: an {SSH_AGENT_KIND} backend has no program folder or parameter file", p.display()));
                 }
                 agents.push((name, cfg));
+                continue;
+            }
+            Some(HANDOUT_KIND) => {
+                let cfg = parse_handout(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Some((_, p)) = companions.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    return Err(format!("{}: a {HANDOUT_KIND} conf has no program folder or parameter file", p.display()));
+                }
+                // The store is a case-insensitive folder of files, so two spellings of one name are one value.
+                if let Some((other, _)) = handouts.iter().find(|(_, h)| h.store.eq_ignore_ascii_case(&cfg.store)) {
+                    return Err(format!("{}: {} is already handed out by {other}", path.display(), cfg.store));
+                }
+                handouts.push((name, cfg));
                 continue;
             }
             Some(other) => return Err(format!("{}: kind `{other}` is not served", path.display())),
@@ -647,12 +742,13 @@ pub fn load(root: &Path) -> Result<Loaded, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
         backends.push((name, cfg));
     }
-    if backends.is_empty() && agents.is_empty() {
+    if backends.is_empty() && agents.is_empty() && handouts.is_empty() {
         return Err(format!("{}: no backend is configured", dir.display()));
     }
     backends.sort_by(|a, b| a.0.cmp(&b.0));
     agents.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((broker, backends, agents))
+    handouts.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((broker, backends, agents, handouts))
 }
 
 #[cfg(test)]
@@ -893,8 +989,8 @@ mod tests {
         let not_isolated = load(&root);
         fs::remove_dir_all(&root).unwrap();
 
-        let (_, b, agents) = loaded.unwrap();
-        assert!(agents.is_empty());
+        let (_, b, agents, handouts) = loaded.unwrap();
+        assert!(agents.is_empty() && handouts.is_empty());
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].0, "g");
         assert_eq!(with_params.unwrap().1.len(), 1);
@@ -1038,7 +1134,7 @@ mod ssh_agent_tests {
         fs::create_dir_all(root.join("backends")).unwrap();
         fs::write(root.join("broker.conf"), "client-sid = S-1-5-21-1-2-3-1001\n").unwrap();
         fs::write(root.join(r"backends\github-ssh.conf"), conf("")).unwrap();
-        let (_, mcp, agents) = load(&root).unwrap();
+        let (_, mcp, agents, _) = load(&root).unwrap();
         assert!(mcp.is_empty());
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].0, "github-ssh");
@@ -1047,6 +1143,58 @@ mod ssh_agent_tests {
         fs::remove_dir(root.join(r"backends\github-ssh")).unwrap();
         fs::write(root.join(r"backends\github-ssh.conf"), conf("").replace("ssh-agent", "smtp")).unwrap();
         assert!(load(&root).unwrap_err().contains("kind `smtp` is not served"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_handout_conf_names_one_secret_one_variable_and_an_optional_window() {
+        let plain = parse_handout("kind = handout\nsecret = DB_PASSWORD\nenv = PGPASSWORD\n").unwrap();
+        assert_eq!(plain, HandoutConfig { store: "DB_PASSWORD".into(), env: "PGPASSWORD".into(), arm_ceiling_minutes: None });
+        let armed =
+            parse_handout("kind = handout\nsecret = GH_TOKEN_STORE\nenv = GH_TOKEN\narmed = yes\narm-ceiling-minutes = 15\n")
+                .unwrap();
+        assert_eq!(armed.arm_ceiling_minutes, Some(15));
+        assert_eq!(kind_of("kind = handout\n").unwrap().as_deref(), Some(HANDOUT_KIND));
+        let base = "kind = handout\nsecret = S_ONE\nenv = V_ONE\n";
+        let cases: Vec<(String, &str)> = vec![
+            ("secret = S\nenv = V\n".into(), "kind = handout is missing"),
+            ("kind = handout\nenv = V\n".into(), "secret is missing"),
+            ("kind = handout\nsecret = S\n".into(), "env is missing"),
+            (format!("{base}secret = S_TWO\n"), "hands out one secret"),
+            (format!("{base}env = V_TWO\n"), "env given twice"),
+            ("kind = handout\nsecret = s-x\nenv = V\n".into(), "not a stored name"),
+            ("kind = handout\nsecret = S\nenv = PATH\n".into(), "may receive"),
+            ("kind = handout\nsecret = S\nenv = 1V\n".into(), "may receive"),
+            (format!("{base}armed = yes\n"), "needs arm-ceiling-minutes"),
+            (format!("{base}arm-ceiling-minutes = 15\n"), "arms nothing"),
+            (format!("{base}armed = no\narm-ceiling-minutes = 15\n"), "as yes"),
+            (format!("{base}armed = yes\narm-ceiling-minutes = 0\n"), "whole number"),
+            (format!("{base}armed = yes\narm-ceiling-minutes = 1441\n"), "whole number"),
+            (format!("{base}program = C:\\x.exe\n"), "not a key of a handout conf"),
+            (format!("{base}kind = handout\n"), "kind must be given once"),
+        ];
+        for (text, why) in cases {
+            let e = parse_handout(&text).err().unwrap_or_else(|| panic!("accepted:\n{text}"));
+            assert!(e.contains(why), "{why}: {e}");
+        }
+    }
+
+    #[test]
+    fn load_serves_handout_confs_alone_and_refuses_two_that_hand_out_one_value() {
+        let root = std::env::temp_dir().join(format!("broker-handout-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("backends")).unwrap();
+        fs::write(root.join("broker.conf"), "client-sid = S-1-5-21-1-2-3-1001\n").unwrap();
+        fs::write(root.join(r"backends\db.conf"), "kind = handout\nsecret = DB_PASSWORD\nenv = PGPASSWORD\n").unwrap();
+        let (_, mcp, agents, handouts) = load(&root).unwrap();
+        assert!(mcp.is_empty() && agents.is_empty());
+        assert_eq!(handouts.len(), 1);
+        assert_eq!(handouts[0].0, "db");
+        fs::write(root.join(r"backends\db2.conf"), "kind = handout\nsecret = db_password\nenv = OTHER\n").unwrap();
+        assert!(load(&root).unwrap_err().contains("already handed out"));
+        fs::remove_file(root.join(r"backends\db2.conf")).unwrap();
+        fs::create_dir(root.join(r"backends\db")).unwrap();
+        assert!(load(&root).unwrap_err().contains("no program folder or parameter file"));
         fs::remove_dir_all(&root).unwrap();
     }
 }

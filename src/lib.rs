@@ -6,12 +6,14 @@ pub mod agent;
 pub mod arm;
 pub mod armctl;
 pub mod b64;
+pub mod client;
 pub mod clock;
 pub mod config;
 pub mod contain;
 pub mod digest;
 pub mod framing;
 pub mod genkeys;
+pub mod handout;
 pub mod hostkey;
 pub mod install;
 pub mod jsonrpc;
@@ -93,11 +95,23 @@ pub fn pipe_path(backend: &str) -> String {
     format!(r"\\.\pipe\{NAME}\{backend}")
 }
 
-/// A backend name is lowercase ASCII letters, digits and dashes, so it can never add a path component to the pipe.
+/// The pipe serving one `handout` conf, `\\.\pipe\<NAME>-handout\<name>`. A namespace of its own: the relay builds only
+/// `<NAME>\<backend>`, so no relay can reach a hand-out, whatever name it is given.
+pub fn handout_pipe_path(name: &str) -> String {
+    format!(r"\\.\pipe\{NAME}-handout\{name}")
+}
+
+/// The prefix of a `handout` conf's arm file, `arm\handout-<name>`. No backend may take a name that starts with it, so
+/// a backend's arm file `arm\<backend>` can never be a hand-out's.
+pub const HANDOUT_ARM_PREFIX: &str = "handout-";
+
+/// A backend name is lowercase ASCII letters, digits and dashes, so it can never add a path component to the pipe, and
+/// never starts with [`HANDOUT_ARM_PREFIX`].
 pub fn is_valid_backend(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with(HANDOUT_ARM_PREFIX)
 }
 
 /// A NUL-terminated UTF-16 copy of `s`, for the wide Win32 calls.
@@ -220,23 +234,29 @@ pub fn token_user_sid() -> Result<Vec<u8>, String> {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return Err(format!("cannot open this process's token (error {})", GetLastError()));
         }
-        let mut len = 0u32;
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-        let err = GetLastError();
-        if err != ERROR_INSUFFICIENT_BUFFER {
-            CloseHandle(token);
-            return Err(format!("cannot size this process's user (error {err})"));
-        }
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut c_void, len, &mut len);
-        let err = GetLastError();
+        let user = token_handle_user(token);
         CloseHandle(token);
-        if ok == 0 {
-            return Err(format!("cannot read this process's user (error {err})"));
-        }
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        copy_sid(user.User.Sid)
+        user
     }
+}
+
+/// The user SID of an open token. The handle stays open; the caller closes it.
+///
+/// # Safety
+/// `token` is a token handle opened with `TOKEN_QUERY`.
+pub unsafe fn token_handle_user(token: HANDLE) -> Result<Vec<u8>, String> {
+    let mut len = 0u32;
+    GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+    let err = GetLastError();
+    if err != ERROR_INSUFFICIENT_BUFFER {
+        return Err(format!("cannot size a token's user (error {err})"));
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    if GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut c_void, len, &mut len) == 0 {
+        return Err(format!("cannot read a token's user (error {})", GetLastError()));
+    }
+    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    copy_sid(user.User.Sid)
 }
 
 /// A copy of a SID.

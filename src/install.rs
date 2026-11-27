@@ -447,6 +447,10 @@ fn checked_files(source: &Path, entries: Vec<([u8; 32], Entry)>, root: &Path) ->
                 Some(config::SSH_AGENT_KIND) => {
                     config::parse_ssh_agent(text).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
+                // A hand-out conf names no program either; it is judged whole too.
+                Some(config::HANDOUT_KIND) => {
+                    config::parse_handout(text).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
                 None => {
                     let cfg = parse_backend(text, root).map_err(|e| format!("{}: {e}", path.display()))?;
                     programs.push((path, cfg));
@@ -998,7 +1002,7 @@ fn install_steps(
     // 4. The state tree, now that the service's SID resolves, with a data folder for each backend the installed
     // configuration serves.
     // An ssh-agent backend keeps no state of its own, so it gets no data folder.
-    let (_, backends, agents) = config::load(root)?;
+    let (_, backends, agents, _) = config::load(root)?;
     let service_sid = sid_to_string(
         &account_sid(&service_account()).map_err(|e| format!("{} does not resolve (error {e})", service_account()))?,
     );
@@ -1290,7 +1294,7 @@ fn add_preamble(backend: &str, replace: bool) -> Result<(PathBuf, PathBuf, PathB
     add_mode(&root.join("backends"), backend, replace)?;
     let pending = root.join(PENDING);
     if exists(&pending) && fs::read_dir(&pending).map_err(|e| format!("{}: {e}", pending.display()))?.next().is_some() {
-        return Err(format!("{} is not empty: one backend waits at a time; enable or discard it first", pending.display()));
+        return Err(format!("{} is not empty: one backend waits at a time; `backend enable` or `backend discard` empties it, whether it holds a new backend or a replacement of a serving one", pending.display()));
     }
     Ok((root, state, pending))
 }
@@ -1306,9 +1310,10 @@ fn add_to_pending(
 ) -> Result<(), String> {
     let (root, state, pending) = (root.to_path_buf(), state.to_path_buf(), pending.to_path_buf());
     let data = data_dir(&state, backend);
-    // An ssh-agent backend keeps no state of its own, so it gets no data folder, as in a full install.
+    // An ssh-agent backend and a hand-out conf keep no state of their own, so they get no data folder, as in a full
+    // install.
     let conf = Path::new(PENDING).join(format!("{backend}.conf"));
-    let agent = mine.iter().any(|(p, b)| p.as_path() == conf.as_path() && std::str::from_utf8(b).is_ok_and(is_ssh_agent_conf));
+    let agent = mine.iter().any(|(p, b)| p.as_path() == conf.as_path() && std::str::from_utf8(b).is_ok_and(keeps_no_state));
     let made_pending = !exists(&pending);
     let made_data = !agent && !exists(&data);
     let result = (|| {
@@ -1372,9 +1377,12 @@ fn add_to_pending(
 }
 
 /// `broker backend discard`: empties `pending\` of one backend so a corrected source can be added.
-/// Refuses a name that is serving; removes `pending\<b>`, `<b>.conf` and `<b>.json`, and the backend's data folder only
-/// when it is empty (a folder holding anything belongs to a backend that ran). Never touches `secrets\` or
-/// `incoming\`: those are minted values, and their removal is the census's act.
+/// Removes `pending\<b>`, `<b>.conf` and `<b>.json`, each judged first as `pending\` is judged. When the name is not
+/// serving, it also removes the backend's data folder if that folder is empty (a folder holding anything belongs to a
+/// backend that ran). When the name IS serving, the pending trio is a replacement staged by `backend add --replace` or
+/// returned there by a rolled-back enable: only that trio goes, and the serving trio and the data folder are never
+/// touched, because the data folder belongs to the serving backend whether or not it holds anything yet. Never touches
+/// `secrets\` or `incoming\`: those are minted values, and their removal is the census's act.
 pub fn backend_discard(backend: &str, previous: bool) -> Result<(), String> {
     require_elevated_trusted_copy()?;
     if !is_valid_backend(backend) {
@@ -1394,24 +1402,30 @@ pub fn backend_discard(backend: &str, previous: bool) -> Result<(), String> {
         }
         return Ok(());
     }
-    for p in [root.join("backends").join(backend), root.join("backends").join(format!("{backend}.conf"))] {
-        if exists(&p) {
-            return Err(format!("{} exists: {backend} is serving, and discard removes only a pending backend", p.display()));
-        }
-    }
-    let pending = root.join(PENDING);
-    let targets: Vec<PathBuf> = [backend.to_string(), format!("{backend}.conf"), format!("{backend}.json")]
+    let serving = [root.join("backends").join(backend), root.join("backends").join(format!("{backend}.conf"))]
         .iter()
-        .map(|n| pending.join(n))
-        .filter(|p| exists(p))
-        .collect();
+        .any(|p| exists(p));
+    let pending = root.join(PENDING);
+    let targets: Vec<PathBuf> = trio(backend).iter().map(|n| pending.join(n)).filter(|p| exists(p)).collect();
     if targets.is_empty() {
-        return Err(format!("nothing of {backend} is pending"));
+        return Err(if serving {
+            format!("nothing of {backend} is pending; it is serving, and `backend remove` is what takes it out of service")
+        } else {
+            format!("nothing of {backend} is pending")
+        });
+    }
+    judge_entry(&pending)?;
+    for p in &targets {
+        judge_entry(p)?;
     }
     for p in &targets {
         let r = if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
         r.map_err(|e| format!("{}: {e}", p.display()))?;
         println!("removed: {}", p.display());
+    }
+    if serving {
+        println!("kept: the serving {backend} and its data folder; the service was not touched");
+        return Ok(());
     }
     let data = data_dir(&state, backend);
     if exists(&data) {
@@ -1472,7 +1486,7 @@ fn remove_steps(backends: &Path, pending: &Path, backend: &str) -> Result<Vec<(P
         return Err(format!("{backend} is not serving: {} does not exist", backends.join(&conf).display()));
     }
     if exists(pending) && fs::read_dir(pending).map_err(|e| format!("{}: {e}", pending.display()))?.next().is_some() {
-        return Err(format!("{} is not empty: one backend waits at a time; enable or discard it first", pending.display()));
+        return Err(format!("{} is not empty: one backend waits at a time; `backend enable` or `backend discard` empties it, whether it holds a new backend or a replacement of a serving one", pending.display()));
     }
     let mut others = 0;
     for entry in fs::read_dir(backends).map_err(|e| format!("{}: {e}", backends.display()))? {
@@ -1547,14 +1561,14 @@ pub fn backend_login(backend: &str, creds: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The secrets a pending backend's configuration names that neither `secrets\` nor `secrets\incoming\` holds.
 /// The stored names a backend's conf needs in the store, by its kind: an MCP backend's `secret` lines, an ssh-agent
-/// backend's `key` lines (its imported seeds). A `generated-key` slot is not among them: the service creates its seed,
-/// so nothing has to be handed in first. A conf of any other kind is refused.
+/// backend's `key` lines (its imported seeds), a hand-out conf's one `secret`. A `generated-key` slot is not among
+/// them: the service creates its seed, so nothing has to be handed in first. A conf of any other kind is refused.
 pub fn conf_stores(text: &str, root: &Path) -> Result<Vec<String>, String> {
     match config::kind_of(text)?.as_deref() {
         None => Ok(parse_backend(text, root)?.secrets.into_iter().map(|s| s.store).collect()),
         Some(config::SSH_AGENT_KIND) => Ok(config::parse_ssh_agent(text)?.keys.into_iter().map(|k| k.store).collect()),
+        Some(config::HANDOUT_KIND) => Ok(vec![config::parse_handout(text)?.store]),
         Some(other) => Err(format!("kind `{other}` is not served")),
     }
 }
@@ -1634,9 +1648,15 @@ pub fn ssh_key_regenerate(backend: &str, store: &str) -> Result<(), String> {
     ssh_key_show(backend)
 }
 
-/// Whether a conf's text declares an `ssh-agent` backend, which keeps no state and so gets no data folder.
+/// Whether a conf's text declares an `ssh-agent` backend.
 fn is_ssh_agent_conf(text: &str) -> bool {
     matches!(config::kind_of(text).ok().flatten().as_deref(), Some(config::SSH_AGENT_KIND))
+}
+
+/// Whether a conf's text declares a kind the service answers itself (an `ssh-agent` backend or a hand-out), which
+/// starts no program, keeps no state and so gets no data folder.
+fn keeps_no_state(text: &str) -> bool {
+    matches!(config::kind_of(text).ok().flatten().as_deref(), Some(config::SSH_AGENT_KIND | config::HANDOUT_KIND))
 }
 
 /// The stored names among `stores` that are neither in the store (`<NAME>.dpapi`) nor waiting in `incoming\`.
@@ -2024,7 +2044,11 @@ pub fn uninstall(provider_revoked: bool) -> Result<(), String> {
                 .to_string(),
             "Revoke each backend's grant at its provider first, then run `broker uninstall --provider-revoked`.".to_string(),
         ];
-        if let Ok((_, backends, agents)) = config::load(&root) {
+        if let Ok((_, backends, agents, handouts)) = config::load(&root) {
+            // A handed-out value's grant is whatever its provider issued; the broker only held it.
+            for (name, h) in &handouts {
+                lines.push(format!("  hand-out {name}: secret {}, issued by its provider", h.store));
+            }
             for (name, b) in backends {
                 lines.push(format!("  backend {name}: secrets {:?}, and any token it obtained itself", b.secrets));
             }

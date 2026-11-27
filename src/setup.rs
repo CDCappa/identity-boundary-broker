@@ -270,7 +270,7 @@ pub fn claude_add_line(relay: &Path, backend: &str) -> String {
 /// What the developer does after the install: one Claude Code command per MCP backend, and the names of the ssh-agent
 /// backends whose generated key's public line the setup prints. Read from the installed tree's own configuration.
 pub fn next_steps(root: &Path) -> Result<(Vec<String>, Vec<String>), String> {
-    let (_, backends, agents) = crate::config::load(root)?;
+    let (_, backends, agents, _) = crate::config::load(root)?;
     let relay = root.join(install::RELAY);
     let lines = backends.iter().map(|(name, _)| claude_add_line(&relay, name)).collect();
     let keys = agents.iter().filter(|(_, a)| !a.generated.is_empty()).map(|(name, _)| name.clone()).collect();

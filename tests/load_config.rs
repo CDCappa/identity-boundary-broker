@@ -46,7 +46,12 @@ fn dependent_load_flags(path: &Path) -> Option<u16> {
 
 #[test]
 fn every_executable_loads_its_imports_from_system32_only() {
-    for exe in [env!("CARGO_BIN_EXE_broker"), env!("CARGO_BIN_EXE_relay"), env!("CARGO_BIN_EXE_ibb-setup")] {
+    for exe in [
+        env!("CARGO_BIN_EXE_broker"),
+        env!("CARGO_BIN_EXE_relay"),
+        env!("CARGO_BIN_EXE_ibb-setup"),
+        env!("CARGO_BIN_EXE_handout"),
+    ] {
         assert_eq!(dependent_load_flags(Path::new(exe)), Some(LOAD_LIBRARY_SEARCH_SYSTEM32), "{exe}");
     }
 }
