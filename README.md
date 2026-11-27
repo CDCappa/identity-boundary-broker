@@ -202,9 +202,14 @@ handout.exe --name <conf name> -- <program> [<arg>...]
 - With `armed = yes`, the value is handed out only while an administrator keeps an arm open with
   `broker arm --handout <conf name> --minutes <m>`. The arm closes by itself after its minutes, which never exceed
   `arm-ceiling-minutes`.
-- The service writes one line per request to `logs\handout.log` in its state folder. Each line holds the time, the conf
-  name, the client's process, the process that started it and its image, the program the client said it would start,
-  the arm's nonce, and `served` or the reason for the refusal. The value is never in it.
+- A hand-out's `secret` cannot be a value that another backend uses. The service refuses to load a hand-out that names
+  an MCP backend's secret or an `ssh-agent` backend's key, because those values are built never to leave the service.
+- The service writes the requests to `logs\handout-<month>.log` in its state folder, a new file each month. Each line
+  holds the time, the conf name, the client's process, the process that started it and its image, the program the
+  client said it would start, the arm's nonce, and the outcome. The value is never in it.
+- A request that reaches the value gets a `requested` line before the value is sent. If that line cannot be written,
+  the request is refused and nothing is sent. Every request then gets a line with `served` or the reason for the refusal.
+- A client has 5 seconds to send its whole request. A slower client is refused.
 
 Any process of the same user can read a running program's environment. So a value handed out this way is protected from
 other users and while no program holds it, but not from the user's other processes while the program runs.

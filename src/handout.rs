@@ -177,7 +177,7 @@ fn bounded(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// One JSON line of `<state>\logs\handout.log`.
+/// One JSON line of `<state>\logs\handout-<month>.log`.
 pub fn row_json(r: &Row) -> String {
     let num = |v: Option<u32>| v.map(|p| p.to_string()).unwrap_or_else(|| "null".into());
     let opt = |v: Option<&str>| v.map(quote).unwrap_or_else(|| "null".into());

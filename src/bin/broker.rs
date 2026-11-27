@@ -27,7 +27,8 @@
 //!
 //! A `kind = handout` conf has a pipe of its own namespace (the `handout` module): the service hands its one stored value
 //! to `handout.exe`, which starts one program with it. A conf with `armed = yes` hands out only while its own arm window
-//! is open, a target of the same arm thread with its own ceiling. Every request is one row in `logs\handout.log`.
+//! is open, a target of the same arm thread with its own ceiling. Every request gets an outcome row in
+//! `logs\handout-<month>.log`, and a request that reaches the value gets a `requested` row before the value leaves.
 
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -60,7 +61,7 @@ use identity_boundary_broker::{
 use windows_sys::core::PWSTR;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_CALL_NOT_IMPLEMENTED,
-    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_TIMEOUT,
     ERROR_PIPE_CONNECTED, ERROR_SERVICE_SPECIFIC_ERROR, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
@@ -761,14 +762,28 @@ enum Wait {
 /// Waits for an overlapped operation on `h` to finish, or for `abort`; on abort the operation is cancelled and
 /// reaped before its `OVERLAPPED` goes out of scope.
 unsafe fn wait_overlapped(h: HANDLE, ov: &OVERLAPPED, abort: HANDLE) -> Wait {
+    match wait_overlapped_within(h, ov, abort, INFINITE) {
+        Some(w) => w,
+        None => Wait::Aborted,
+    }
+}
+
+/// [`wait_overlapped`] with a bound in milliseconds: `None` means the bound passed first, and the operation was cancelled
+/// and reaped the same way as on abort.
+unsafe fn wait_overlapped_within(h: HANDLE, ov: &OVERLAPPED, abort: HANDLE, ms: u32) -> Option<Wait> {
     let handles = [ov.hEvent, abort];
-    if WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) == WAIT_OBJECT_0 {
-        return Wait::Done;
+    let r = WaitForMultipleObjects(2, handles.as_ptr(), 0, ms);
+    if r == WAIT_OBJECT_0 {
+        return Some(Wait::Done);
     }
     CancelIoEx(h, ov);
     let mut n = 0u32;
     GetOverlappedResult(h, ov, &mut n, 1);
-    Wait::Aborted
+    if r == WAIT_OBJECT_0 + 1 {
+        Some(Wait::Aborted)
+    } else {
+        None
+    }
 }
 
 enum Connect {
@@ -842,6 +857,12 @@ impl ServerPipe {
 
     /// One overlapped read or write. `Ok(None)` means `abort` was set first; a broken pipe on read is `Ok(Some(0))`.
     fn io(&self, buf: *mut u8, len: usize, write: bool, abort: HANDLE) -> Result<Option<usize>, u32> {
+        self.io_within(buf, len, write, abort, INFINITE)
+    }
+
+    /// [`ServerPipe::io`] bounded to `ms` milliseconds; a bound that passes first is `Err(ERROR_TIMEOUT)`, with the
+    /// operation cancelled.
+    fn io_within(&self, buf: *mut u8, len: usize, write: bool, abort: HANDLE, ms: u32) -> Result<Option<usize>, u32> {
         let event = Event::manual()?;
         unsafe {
             let mut ov: OVERLAPPED = std::mem::zeroed();
@@ -857,8 +878,10 @@ impl ServerPipe {
                     return if err == ERROR_BROKEN_PIPE && !write { Ok(Some(0)) } else { Err(err) };
                 }
             }
-            if let Wait::Aborted = wait_overlapped(self.0, &ov, abort) {
-                return Ok(None);
+            match wait_overlapped_within(self.0, &ov, abort, ms) {
+                Some(Wait::Done) => {}
+                Some(Wait::Aborted) => return Ok(None),
+                None => return Err(ERROR_TIMEOUT),
             }
             let mut done = 0u32;
             if GetOverlappedResult(self.0, &ov, &mut done, 0) == 0 {
@@ -1202,12 +1225,17 @@ impl Log {
 
     /// Appends one line. A failed write does not stop the service.
     fn append(&self, file: &str, line: &str) {
+        let _ = self.try_append(file, line);
+    }
+
+    /// Appends one line and reports whether it was written, for the one record a value may not leave without.
+    fn try_append(&self, file: &str, line: &str) -> io::Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join(file))
-            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
     }
 
     fn lifecycle(&self, message: &str) {
@@ -1257,9 +1285,10 @@ impl Log {
         );
     }
 
-    /// One row per hand-out request, served or refused, in `handout.log`.
-    fn handout(&self, r: &handout::Row) {
-        self.append("handout.log", &handout::row_json(r));
+    /// One row of a hand-out request in `handout-<month>.log`, which rotates by month as the stderr logs do, so refused
+    /// requests in a loop cannot grow one file without end. The caller learns whether the row was written.
+    fn handout(&self, r: &handout::Row) -> io::Result<()> {
+        self.try_append(&format!("handout-{}.log", month(now())), &handout::row_json(r))
     }
 
     fn stderr(&self, backend: &str, session: u64, line: &str) {
@@ -1702,7 +1731,8 @@ fn serve_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: &
 }
 
 /// One request: who asked, what they said they would start, whether the window allows it, and the value or the
-/// refusal. Exactly one row is written whatever happens, and the value never reaches it.
+/// refusal. Every request gets one outcome row whatever happens. A request that reaches the value gets a `requested`
+/// row first, and is refused when that row cannot be written. The value never reaches a row.
 fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: &HandoutContext) {
     let client_pid = pipe.client_pid();
     let parent = client_pid.and_then(parent_of);
@@ -1712,6 +1742,7 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
     };
     let mut reported: Option<String> = None;
     let mut nonce: Option<String> = None;
+    let mut header_sent = false;
     let outcome = (|| -> Result<(), String> {
         // The pipe's DACL already admits only the client user and SYSTEM; this names the refusal in a row.
         let user = pipe_client_user(pipe)?;
@@ -1728,13 +1759,32 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
                 _ => return Err("disarmed or expired".into()),
             }
         }
+        // The record comes before the value: a value never leaves without its row, so a row that cannot be written
+        // refuses the request. The outcome row after serving may fail; this one still stands.
+        log.handout(&handout::Row {
+            ts: now(),
+            name: &h.name,
+            client_pid,
+            parent_pid,
+            parent_image,
+            reported_program: reported.as_deref(),
+            nonce: nonce.as_deref(),
+            outcome: "requested",
+        })
+        .map_err(|e| format!("the request cannot be recorded ({e}), so nothing is sent"))?;
         let mut value = load_secret_raw(&ctx.secrets, &h.cfg.store).map_err(|e| format!("the stored value cannot be read: {e}"))?;
         let sent = (|| {
             if value.is_empty() || value.len() > handout::VALUE_MAX {
                 return Err(format!("the stored value's length {} is outside 1..={}", value.len(), handout::VALUE_MAX));
             }
             let header = handout::served_header(&h.cfg.env, value.len());
-            match pipe.write_all(header.as_bytes(), stop).and_then(|ok| if ok { pipe.write_all(&value, stop) } else { Ok(false) }) {
+            match pipe.write_all(header.as_bytes(), stop) {
+                Ok(true) => {}
+                Ok(false) => return Err("the service stopped before the value was sent".to_string()),
+                Err(e) => return Err(format!("writing to the client failed (error {e})")),
+            }
+            header_sent = true;
+            match pipe.write_all(&value, stop) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("the service stopped before the value was sent".to_string()),
                 Err(e) => Err(format!("writing to the client failed (error {e})")),
@@ -1746,12 +1796,16 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
     let outcome_text = match &outcome {
         Ok(()) => "served".to_string(),
         Err(why) => {
-            // The refusal goes to the client too; a write that fails here changes nothing in the row.
-            let _ = pipe.write_all(handout::refused_line(why).as_bytes(), stop);
+            // Before the header, the refusal goes to the client too. After it, the client counts the value's bytes from
+            // the header, so any text written now would be read as value: the pipe only closes, and the client refuses
+            // on the short read.
+            if !header_sent {
+                let _ = pipe.write_all(handout::refused_line(why).as_bytes(), stop);
+            }
             why.clone()
         }
     };
-    log.handout(&handout::Row {
+    let _ = log.handout(&handout::Row {
         ts: now(),
         name: &h.name,
         client_pid,
@@ -1762,15 +1816,39 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
         outcome: &outcome_text,
     });
     // A disconnect discards what the client has not read yet, so the instance waits for the client to close first.
-    wait_for_close(pipe, stop);
+    if !(outcome.is_err() && header_sent) {
+        wait_for_close(pipe, stop);
+    }
+}
+
+/// How long a client has to send its whole request line once the pipe is open. The client writes that one short line
+/// at once, so a client slower than this is idle, and a few idle ones would hold every hand-out instance. The bound is
+/// on the whole line, never per byte, so a client sending one byte at a time cannot stretch it.
+const HANDOUT_REQUEST_MS: u32 = 5_000;
+
+/// How long an instance waits, in all, for the client to close after the answer, for the same reason.
+const HANDOUT_CLOSE_MS: u32 = 5_000;
+
+/// The milliseconds left until `deadline`, or `None` once it has passed.
+fn ms_left(deadline: std::time::Instant) -> Option<u32> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        None
+    } else {
+        Some(u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1))
+    }
 }
 
 /// Reads the request line, newline removed: at most `handout::REQUEST_MAX` bytes, then a newline, then nothing.
 fn read_request_line(pipe: &ServerPipe, stop: HANDLE) -> Result<Vec<u8>, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(HANDOUT_REQUEST_MS));
+    let late = || format!("the client sent no whole request within {} s", HANDOUT_REQUEST_MS / 1000);
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        match pipe.io(byte.as_mut_ptr(), 1, false, stop) {
+        let Some(ms) = ms_left(deadline) else { return Err(late()) };
+        match pipe.io_within(byte.as_mut_ptr(), 1, false, stop, ms) {
+            Err(ERROR_TIMEOUT) => return Err(late()),
             Ok(Some(1)) if byte[0] == b'\n' => return Ok(line),
             Ok(Some(1)) => {
                 if line.len() == handout::REQUEST_MAX {
@@ -1785,11 +1863,14 @@ fn read_request_line(pipe: &ServerPipe, stop: HANDLE) -> Result<Vec<u8>, String>
     }
 }
 
-/// Reads and discards until the client closes its end, the service stops, or the client has sent a bound's worth.
+/// Reads and discards until the client closes its end, the service stops, the client has sent a bound's worth, or
+/// `HANDOUT_CLOSE_MS` has passed.
 fn wait_for_close(pipe: &ServerPipe, stop: HANDLE) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(HANDOUT_CLOSE_MS));
     let mut buf = vec![0u8; 4096];
     let mut extra = 0usize;
-    while let Ok(Some(n)) = pipe.io(buf.as_mut_ptr(), buf.len(), false, stop) {
+    while let Some(ms) = ms_left(deadline) {
+        let Ok(Some(n)) = pipe.io_within(buf.as_mut_ptr(), buf.len(), false, stop, ms) else { return };
         if n == 0 {
             return;
         }
@@ -2655,21 +2736,118 @@ mod tests {
         };
         assert!(matches!(handout_once("gone", &plain, &ctx, &log), Answer::Refused(r) if r.contains("cannot be read")));
 
-        let rows = fs::read_to_string(logs.join("handout.log")).unwrap();
+        // The rows rotate by month, and this month's file holds every row.
+        let file = logs.join(format!("handout-{}.log", month(now())));
+        let rows = fs::read_to_string(&file).unwrap();
         let rows: Vec<&str> = rows.lines().collect();
-        assert_eq!(rows.len(), 5, "one row per request: {rows:?}");
+        // One outcome row per request, and a `requested` row before it for each request that reached the value.
+        assert_eq!(rows.len(), 7, "{rows:?}");
         assert!(rows[0].contains(r#""outcome":"disarmed or expired""#) && rows[0].contains(r#""nonce":"-""#));
-        assert!(rows[1].contains(r#""outcome":"served""#) && rows[1].contains(&format!(r#""nonce":"{N}""#)));
-        assert!(rows[1].contains(&format!(r#""client_pid":{}"#, std::process::id())));
-        assert!(rows[1].contains(r#""program_reported_by_client":"C:\\Tools\\reported-program.exe""#));
-        // The client here is this test process, so its parent is whatever started the test binary.
-        assert!(!rows[1].contains(r#""parent_pid":null"#), "{}", rows[1]);
-        assert!(rows[3].contains("client user"));
-        assert!(rows[4].contains("cannot be read") && rows[4].contains(r#""name":"gone""#));
+        for r in &rows[1..3] {
+            assert!(r.contains(&format!(r#""nonce":"{N}""#)));
+            assert!(r.contains(&format!(r#""client_pid":{}"#, std::process::id())));
+            assert!(r.contains(r#""program_reported_by_client":"C:\\Tools\\reported-program.exe""#));
+            // The client here is this test process, so its parent is whatever started the test binary.
+            assert!(!r.contains(r#""parent_pid":null"#), "{r}");
+        }
+        assert!(rows[1].contains(r#""outcome":"requested""#), "{}", rows[1]);
+        assert!(rows[2].contains(r#""outcome":"served""#), "{}", rows[2]);
+        assert!(rows[3].contains("expired"));
+        assert!(rows[4].contains("client user"));
+        assert!(rows[5].contains(r#""outcome":"requested""#) && rows[5].contains(r#""name":"gone""#));
+        assert!(rows[6].contains("cannot be read") && rows[6].contains(r#""name":"gone""#));
         // The value is in no row; the positive control shows the scan finds it where it is.
-        let all = fs::read(logs.join("handout.log")).unwrap();
+        let all = fs::read(&file).unwrap();
         assert!(!holds(&all, value), "the value reached the log");
         assert!(holds(&[b"x".as_slice(), value, b"y"].concat(), value));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_handout_whose_row_cannot_be_written_sends_nothing() {
+        use identity_boundary_broker::handout::Answer;
+        let root = std::env::temp_dir().join(format!("{NAME}-handout-norow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let secrets = root.join("secrets");
+        fs::create_dir_all(&secrets).unwrap();
+        fs::write(secrets.join("PLAIN_STORE.dpapi"), dpapi(b"NO-ROW-VALUE-MARKER", true).unwrap()).unwrap();
+        let ctx = HandoutContext { secrets: secrets.clone(), client: token_user_sid().unwrap() };
+        let h = Handout {
+            name: "plain".into(),
+            path: handout_pipe_path("plain"),
+            cfg: config::parse_handout("kind = handout\nsecret = PLAIN_STORE\nenv = PLAIN\n").unwrap(),
+            window: Mutex::new(None),
+        };
+        // The control: with a writable log folder the same conf is served.
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        match handout_once("row-ok", &h, &ctx, &Log::new(logs.clone())) {
+            Answer::Served { value: mut got, .. } => got.fill(0),
+            Answer::Refused(r) => panic!("the control was refused: {r}"),
+        }
+        // A log folder that does not exist: no row can be written, so the request is refused and no value is sent.
+        let missing = root.join("no-logs-here");
+        match handout_once("row-fails", &h, &ctx, &Log::new(missing.clone())) {
+            Answer::Refused(r) => assert!(r.contains("cannot be recorded"), "{r}"),
+            Answer::Served { value: mut got, .. } => {
+                got.fill(0);
+                panic!("a value left with no row");
+            }
+        }
+        assert!(!missing.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_idle_or_trickling_handout_client_is_refused_within_the_bound() {
+        let root = std::env::temp_dir().join(format!("{NAME}-handout-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (secrets, logs) = (root.join("secrets"), root.join("logs"));
+        fs::create_dir_all(&secrets).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let log = Log::new(logs.clone());
+        let ctx = HandoutContext { secrets, client: token_user_sid().unwrap() };
+        let h = Handout {
+            name: "idle".into(),
+            path: handout_pipe_path("idle"),
+            cfg: config::parse_handout("kind = handout\nsecret = IDLE_STORE\nenv = IDLE\n").unwrap(),
+            window: Mutex::new(None),
+        };
+        let bound = std::time::Duration::from_millis(u64::from(HANDOUT_REQUEST_MS));
+        // `trickle`: one byte a second and never a newline, which a per-byte bound would let run for an hour.
+        for (tag, trickle) in [("silent", false), ("trickle", true)] {
+            let stop = Event::manual().unwrap();
+            let (path, pipe) = pipe_with_client_grant(tag, CLIENT_GRANT);
+            let stop_handle = stop.0 as usize;
+            let elapsed = thread::scope(|s| {
+                let server = s.spawn(|| {
+                    let stop = stop_handle as HANDLE;
+                    assert!(matches!(pipe.connect(stop), Connect::Client));
+                    let start = std::time::Instant::now();
+                    handle_handout(&h, &pipe, stop, &log, &ctx);
+                    pipe.disconnect();
+                    start.elapsed()
+                });
+                let client = identity_boundary_broker::client::Pipe::open(&path).unwrap();
+                if trickle {
+                    while !server.is_finished() {
+                        if client.write_all(b"x").is_err() {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                }
+                let elapsed = server.join().unwrap();
+                drop(client);
+                elapsed
+            });
+            // The request bound, then at most the close bound while the client still holds the pipe open.
+            let close = std::time::Duration::from_millis(u64::from(HANDOUT_CLOSE_MS));
+            let slack = std::time::Duration::from_secs(2);
+            assert!(elapsed >= bound && elapsed < bound + close + slack, "{tag}: the request took {elapsed:?}");
+        }
+        let rows = fs::read_to_string(logs.join(format!("handout-{}.log", month(now())))).unwrap();
+        assert_eq!(rows.lines().filter(|r| r.contains("no whole request within")).count(), 2, "{rows}");
         let _ = fs::remove_dir_all(&root);
     }
 }

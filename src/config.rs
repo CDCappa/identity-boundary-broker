@@ -745,6 +745,20 @@ pub fn load(root: &Path) -> Result<Loaded, String> {
     if backends.is_empty() && agents.is_empty() && handouts.is_empty() {
         return Err(format!("{}: no backend is configured", dir.display()));
     }
+    // A hand-out releases its value to any process of the user while it is served. The values MCP backends inject and
+    // the seeds ssh-agent backends sign with are built never to leave the service, so no hand-out may name one; checked
+    // once every conf is read, so the order of the files does not matter.
+    for (name, h) in &handouts {
+        let mcp = backends.iter().find(|(_, b)| b.secrets.iter().any(|s| s.store.eq_ignore_ascii_case(&h.store))).map(|(n, _)| n);
+        let agent = agents.iter().find(|(_, a)| a.stores().iter().any(|s| s.eq_ignore_ascii_case(&h.store))).map(|(n, _)| n);
+        if let Some(other) = mcp.or(agent) {
+            return Err(format!(
+                "{}: {name}.conf hands out {}, which {other} uses; a hand-out never releases a backend's secret or seed",
+                dir.display(),
+                h.store
+            ));
+        }
+    }
     backends.sort_by(|a, b| a.0.cmp(&b.0));
     agents.sort_by(|a, b| a.0.cmp(&b.0));
     handouts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1195,6 +1209,43 @@ mod ssh_agent_tests {
         fs::remove_file(root.join(r"backends\db2.conf")).unwrap();
         fs::create_dir(root.join(r"backends\db")).unwrap();
         assert!(load(&root).unwrap_err().contains("no program folder or parameter file"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_handout_never_names_a_backend_secret_or_an_agent_seed() {
+        let root = std::env::temp_dir().join(format!("broker-handout-other-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let backends = root.join("backends");
+        let tree = backends.join("g");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(root.join("broker.conf"), "client-sid = S-1-5-21-1-2-3-1001\n").unwrap();
+        fs::write(tree.join("python.exe"), b"MZ").unwrap();
+        fs::write(tree.join("python313._pth"), b"Lib\r\n").unwrap();
+        let program = tree.join("python.exe");
+        fs::write(
+            backends.join("g.conf"),
+            format!("program = {}\narg = -I\narg = -m\narg = x\nsecret = EXAMPLE_API_KEY\n", program.display()),
+        )
+        .unwrap();
+        fs::write(
+            backends.join("a.conf"),
+            format!("kind = ssh-agent\ngenerated-key = EXAMPLE_DEPLOY_SEED example-deploy\nhost-key = {}\n", host()),
+        )
+        .unwrap();
+        // The control: a hand-out on a value of its own loads beside both backends.
+        fs::write(backends.join("z.conf"), "kind = handout\nsecret = DB_PASSWORD\nenv = PGPASSWORD\n").unwrap();
+        let (_, mcp, agents, handouts) = load(&root).unwrap();
+        assert_eq!((mcp.len(), agents.len(), handouts.len()), (1, 1, 1));
+        // An agent's seed, in another spelling, and an MCP backend's secret are both refused. The hand-out's file sorts
+        // before and after the backend it names, so the order the folder lists them in does not decide.
+        for (file, store) in [("z.conf", "example_deploy_seed"), ("b.conf", "EXAMPLE_API_KEY")] {
+            fs::remove_file(backends.join("z.conf")).ok();
+            fs::remove_file(backends.join("b.conf")).ok();
+            fs::write(backends.join(file), format!("kind = handout\nsecret = {store}\nenv = OUT\n")).unwrap();
+            let e = load(&root).unwrap_err();
+            assert!(e.contains("never releases a backend's secret or seed"), "{store}: {e}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }
