@@ -563,6 +563,126 @@ Assert-Copy 'copia-lista-vacia'              $asServed @{ $tg = $serving } @() @
 # 4: a GENERATED conf without armed-env is still refused while another file is a valid copy: the exemption attaches to
 # the copy, never to the name.
 Assert-Copy 'generado-sin-armed-env'         $asServed @{ $gwB = (New-BrokerBackendConf 'example-gw-b' $copyRoots) } @($gwB) @('difiere del generado')
+
+# A chain link (-FromSource): the copy is judged against the signed previous source's pins, never against the install
+# and never against the previous folder, which an agent can change after it was signed.
+$servingSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($serving)))
+function Assert-ChainCopy([string]$Name, [hashtable]$Pins, [string[]]$Expect) {
+  $script:n++
+  Set-Installed @{}
+  $r = Test-BrokerInstallSource (New-Source $Name $asServed -WithPythonProgram -R $copyRoots) $copyRoots -Copied @($tg) -CopiedPins $Pins
+  $joined = $r.Refusals -join ' | '
+  $ok = if (-not $Expect) { $r.Refusals.Count -eq 0 } else { @($Expect | Where-Object { $joined -notlike "*$_*" }).Count -eq 0 }
+  if (-not $ok) { $script:failed++ }
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+}
+# The control: a copy at its pin passes with nothing installed to compare it with.
+Assert-ChainCopy 'cadena-copia-en-su-pin-pasa'    @{ $tg = $servingSha } @()
+Assert-ChainCopy 'cadena-copia-fuera-de-su-pin'   @{ $tg = ('0' * 64) } @('difiere de la base firmada', 'difiere del generado')
+Assert-ChainCopy 'cadena-base-no-la-fija'         @{ 'backends\otro.conf' = $servingSha } @('la base firmada no lo fija', 'difiere del generado')
+
+# The base itself: its SHA256SUMS must hash to the signed digest, and the copy must hold exactly its pinned files.
+$baseDir = Join-Path $scratch 'base-de-cadena'
+$baseFiles = [ordered]@{ 'backends\uno.conf' = "program = x`n"; 'backends\uno\app.txt' = 'app'; 'relay.exe' = 'r' }
+foreach ($k in $baseFiles.Keys) {
+  $p = Join-Path $baseDir $k
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $p))
+  [IO.File]::WriteAllText($p, $baseFiles[$k], $utf8)
+}
+$sumLines = foreach ($k in $baseFiles.Keys) { '{0}  {1}' -f [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($baseFiles[$k]))).ToLowerInvariant(), $k.Replace('\', '/') }
+[IO.File]::WriteAllText((Join-Path $baseDir 'SHA256SUMS'), (($sumLines + '') -join "`n"), $utf8)
+$baseSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $baseDir 'SHA256SUMS'))))
+function Write-ChainCell([string]$Name, [bool]$Ok, [string]$Text) {
+  $script:n++
+  if (-not $Ok) { $script:failed++ }
+  '{0,-4} {1,-44} {2}' -f ($(if ($Ok) { 'ok' } else { 'FAIL' })), $Name, $Text
+}
+$basePins = Read-BrokerSourceBasePins $baseDir $baseSha
+Write-ChainCell 'cadena-base-firmada-se-lee' ($basePins.Count -eq 2 -and -not $basePins.ContainsKey('relay.exe')) "$($basePins.Count) pines de backends\"
+$err = try { [void](Read-BrokerSourceBasePins $baseDir ('0' * 64)); '' } catch { "$_" }
+Write-ChainCell 'cadena-base-otra-huella-se-rechaza' ($err -like '*no es la firmada*') $err
+# The copy, judged as the generator judges it: equal, one byte changed, a file more, a file less, a link.
+$copyDir = Join-Path $scratch 'copia-de-cadena'
+function Reset-ChainCopy {
+  if (Test-Path -LiteralPath $copyDir) { Remove-Item -LiteralPath $copyDir -Recurse -Force }
+  Copy-Item -LiteralPath (Join-Path $baseDir 'backends') -Destination (Join-Path $copyDir 'backends') -Recurse
+}
+Reset-ChainCopy
+$x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
+Write-ChainCell 'cadena-copia-igual-pasa' ($x.Count -eq 0) ($x -join ' | ')
+[IO.File]::WriteAllText((Join-Path $copyDir 'backends\uno.conf'), "program = y`n", $utf8)
+$x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
+Write-ChainCell 'cadena-un-byte-cambiado-se-rechaza' (($x -join ' | ') -like '*uno.conf: tiene*la base firmada lo fija*') ($x -join ' | ')
+Reset-ChainCopy
+[IO.File]::WriteAllText((Join-Path $copyDir 'backends\dos.conf'), "program = x`n", $utf8)
+$x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
+Write-ChainCell 'cadena-archivo-de-mas-se-rechaza' (($x -join ' | ') -like '*dos.conf: la base firmada no lo fija*') ($x -join ' | ')
+Reset-ChainCopy
+Remove-Item -LiteralPath (Join-Path $copyDir 'backends\uno\app.txt')
+$x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
+Write-ChainCell 'cadena-archivo-de-menos-se-rechaza' (($x -join ' | ') -like '*app.txt: la base firmada lo fija y la copia no lo tiene*') ($x -join ' | ')
+Reset-ChainCopy
+[void][IO.Directory]::CreateDirectory((Join-Path $scratch 'fuera'))
+New-Item -ItemType Junction -Path (Join-Path $copyDir 'backends\enlace') -Target (Join-Path $scratch 'fuera') | Out-Null
+$x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
+Write-ChainCell 'cadena-enlace-se-rechaza' (($x -join ' | ') -like '*enlace: es un enlace*') ($x -join ' | ')
+Remove-Item -LiteralPath (Join-Path $copyDir 'backends\enlace') -Force
+
+# The chain check (Test-BrokerSourceChain): a scratch install and two links, judged on their manifests. The control fits;
+# each negative changes one thing and must be reported, so the check is shown to see a difference.
+$chainRoot = Join-Path $scratch 'cadena'
+function New-ChainTree([string]$Dir, [Collections.IDictionary]$Files, [switch]$WithManifest) {
+  if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+  foreach ($k in $Files.Keys) {
+    $p = Join-Path $Dir $k
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $p))
+    [IO.File]::WriteAllText($p, $Files[$k], $utf8)
+  }
+  if (-not $WithManifest) { return }
+  $sums = foreach ($k in $Files.Keys) { '{0}  {1}' -f [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($Files[$k]))).ToLowerInvariant(), $k.Replace('\', '/') }
+  [IO.File]::WriteAllText((Join-Path $Dir 'SHA256SUMS'), (($sums + '') -join "`n"), $utf8)
+  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $Dir 'SHA256SUMS'))))
+}
+$instFiles = [ordered]@{ 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x' }
+$l1Files = [ordered]@{ 'relay.exe' = 'r'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\b\y.txt' = 'y' }
+$l2Files = [ordered]@{ 'relay.exe' = 'r'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\b\y.txt' = 'y'; 'backends\c.conf' = "program = c`n" }
+$inst = Join-Path $chainRoot 'instalado'
+New-ChainTree $inst $instFiles
+$l1 = Join-Path $chainRoot 'eslabon-1'; $l1Sha = New-ChainTree $l1 $l1Files -WithManifest
+$l2 = Join-Path $chainRoot 'eslabon-2'; $l2Sha = New-ChainTree $l2 $l2Files -WithManifest
+$goodChain = @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'b' }, [pscustomobject]@{ Source = $l2; Sha256 = $l2Sha; Backend = 'c' })
+function Assert-Chain([string]$Name, [object[]]$Links, [string]$Expect) {
+  $r = Test-BrokerSourceChain $inst $Links
+  $joined = $r.Refusals -join ' | '
+  $ok = if (-not $Expect) { $r.Refusals.Count -eq 0 } else { $joined -like "*$Expect*" }
+  Write-ChainCell $Name $ok $(if ($joined) { $joined } else { "encaja; huella del instalado $($r.InstallDigest)" })
+}
+Assert-Chain 'cadena-encaja'                    $goodChain ''
+# The check must be shown to see a difference on the install side: one byte changed, one file missing.
+[IO.File]::WriteAllText((Join-Path $inst 'backends\a\x.txt'), 'X', $utf8)
+Assert-Chain 'cadena-instalado-un-byte-distinto' $goodChain 'eslabon 1: backends\a\x.txt: difiere, en los demas backends del eslabon 1 es'
+New-ChainTree $inst $instFiles
+Remove-Item -LiteralPath (Join-Path $inst 'backends\a\x.txt')
+Assert-Chain 'cadena-instalado-sin-un-archivo'   $goodChain 'eslabon 1: backends\a\x.txt: esta en los demas backends del eslabon 1 y no en el arbol instalado'
+New-ChainTree $inst $instFiles
+# The links themselves: a wrong digest, a link built on the wrong tree, a declared backend the link does not carry.
+Assert-Chain 'cadena-huella-equivocada'          @([pscustomobject]@{ Source = $l1; Sha256 = ('0' * 64); Backend = 'b' }) 'la base no es la firmada'
+$l2bad = Join-Path $chainRoot 'eslabon-2-mal'
+$l2badFiles = [ordered]@{ 'relay.exe' = 'r'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\c.conf' = "program = c`n" }
+$l2badSha = New-ChainTree $l2bad $l2badFiles -WithManifest
+Assert-Chain 'cadena-eslabon-sobre-otro-arbol'   @($goodChain[0], [pscustomobject]@{ Source = $l2bad; Sha256 = $l2badSha; Backend = 'c' }) 'eslabon 2: backends\b\y.txt: esta en el eslabon 1 entero y no en los demas backends del eslabon 2'
+Assert-Chain 'cadena-backend-declarado-ausente'  @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'z' }) 'no fija backends\z.conf'
+# The declaration decides the trio: declaring `a` for link 1 leaves b's files among the others, which the install lacks.
+Assert-Chain 'cadena-trio-por-declaracion'       @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'a' }) 'backends\b.conf: esta en los demas backends del eslabon 1 y no en el arbol instalado'
+# The entry script over a chain file: the control exits 0, a changed install exits 1.
+$chainFile = Join-Path $chainRoot 'cadena.txt'
+[IO.File]::WriteAllText($chainFile, "# prueba`n$l1Sha  b  $l1`n$l2Sha  c  $l2`n", $utf8)
+$entryChain = Join-Path $PSScriptRoot 'Test-BrokerSourceChain.ps1'
+$o = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $entryChain -ProfilePath $BrokerProfilePath -ChainFile $chainFile -InstallRoot $inst 2>&1 | ForEach-Object { "$_" }
+Write-ChainCell 'cadena-script-encaja-sale-0' ($LASTEXITCODE -eq 0 -and ($o -join ' ') -like '*ENCAJA*') ($o | Select-Object -Last 1)
+[IO.File]::WriteAllText((Join-Path $inst 'backends\a.conf'), "program = A`n", $utf8)
+$o = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $entryChain -ProfilePath $BrokerProfilePath -ChainFile $chainFile -InstallRoot $inst 2>&1 | ForEach-Object { "$_" }
+Write-ChainCell 'cadena-script-no-encaja-sale-1' ($LASTEXITCODE -eq 1 -and ($o -join ' ') -like '*NO ENCAJA*') (($o | Where-Object { $_ -like '*eslabon 1*' }) -join ' | ')
 $BrokerPythonPrograms = $savedPy; $BrokerPythonProgramNames = $savedPyNames
 
 function Assert-Pins([string]$Name, [scriptblock]$Mutate, [string]$Expect) {

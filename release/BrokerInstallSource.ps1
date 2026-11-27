@@ -1163,6 +1163,108 @@ function Test-BrokerSourceLoad([string]$Source, [string]$BrokerExe, $Roots = (Ge
   [pscustomobject]@{ Ok = ($expected -and $base.ExitCode -eq 0); Lines = $lines }
 }
 
+# The pins of a previous source that a new one is built on (`-FromSource`): its `SHA256SUMS` is read ONCE, must hash to
+# the digest the signer approved, and its `backends\` lines become the pins, relative path -> SHA-256. The folder itself
+# is never trusted: it is agent-writable, so the COPY is what gets judged against these pins (Get-BrokerCopyBaseRefusals).
+function Read-BrokerSourceBasePins([string]$Base, [string]$Sha256) {
+  $manifestPath = Join-Path $Base 'SHA256SUMS'
+  if (-not [IO.File]::Exists($manifestPath)) { throw "la fuente base $Base no tiene SHA256SUMS" }
+  $mbytes = [IO.File]::ReadAllBytes($manifestPath)
+  $msha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($mbytes))
+  if ($msha -ne $Sha256.ToUpperInvariant()) { throw "el SHA256SUMS de la fuente base hashea $msha, no $($Sha256.ToUpperInvariant()); la base no es la firmada" }
+  $pins = @{}
+  foreach ($line in ((ConvertFrom-StrictUtf8 $mbytes 'SHA256SUMS') -split "`r?`n")) {
+    if ($line.Trim() -eq '') { continue }
+    if ($line.IndexOf('  ') -ne 64) { throw "SHA256SUMS de la base: linea mal formada '$line'" }
+    $rel = $line.Substring(66).TrimEnd().Replace('/', '\')
+    if ($rel -like 'backends\*') { $pins[$rel] = $line.Substring(0, 64).ToUpperInvariant() }
+  }
+  if ($pins.Count -eq 0) { throw 'el SHA256SUMS de la base no fija ningun archivo de backends\' }
+  $pins
+}
+
+# Judges a COPIED `backends\` tree against a base's pins: the same set of files, no more and no fewer, each at its pin,
+# and no reparse point anywhere. A file the new backend adds is written after this judgement, so it never reaches it.
+function Get-BrokerCopyBaseRefusals([string]$Source, [hashtable]$Pins) {
+  $refusals = [Collections.Generic.List[string]]::new()
+  $root = Join-Path $Source 'backends'
+  $seen = @{}
+  foreach ($item in (Get-ChildItem -LiteralPath $root -Recurse -Force)) {
+    $rel = 'backends\' + $item.FullName.Substring($root.Length).TrimStart('\')
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $refusals.Add("${rel}: es un enlace"); continue }
+    if ($item.PSIsContainer) { continue }
+    $key = @($Pins.Keys | Where-Object { Test-SamePath $_ $rel })
+    if ($key.Count -ne 1) { $refusals.Add("${rel}: la base firmada no lo fija"); continue }
+    $seen[$key[0]] = $true
+    $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($item.FullName)))
+    if ($got -ne $Pins[$key[0]]) { $refusals.Add("${rel}: tiene $got, la base firmada lo fija en $($Pins[$key[0]])") }
+  }
+  foreach ($k in $Pins.Keys) { if (-not $seen.ContainsKey($k)) { $refusals.Add("${k}: la base firmada lo fija y la copia no lo tiene") } }
+  $refusals.ToArray()
+}
+
+# The files under `<Root>\backends\`, relative path -> SHA-256, read without following links: a reparse point is a
+# refusal, never a file to hash. Used on the install tree, where `backend add` reads the serving backends.
+function Get-BrokerTreePins([string]$Root) {
+  $pins = @{}; $refusals = [Collections.Generic.List[string]]::new()
+  $dir = Join-Path $Root 'backends'
+  if (-not [IO.Directory]::Exists($dir)) { $refusals.Add("$dir no existe"); return [pscustomobject]@{ Pins = $pins; Refusals = $refusals.ToArray() } }
+  foreach ($item in (Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
+    $rel = 'backends\' + $item.FullName.Substring($dir.Length).TrimStart('\')
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $refusals.Add("${rel}: es un enlace"); continue }
+    if ($item.PSIsContainer) { continue }
+    $pins[$rel] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($item.FullName)))
+  }
+  [pscustomobject]@{ Pins = $pins; Refusals = $refusals.ToArray() }
+}
+
+# The mismatches between two pin sets (relative path -> SHA-256), compared without regard to case as the broker does.
+function Compare-BrokerPinSets([hashtable]$Want, [hashtable]$Have, [string]$WantLabel, [string]$HaveLabel) {
+  $out = [Collections.Generic.List[string]]::new()
+  foreach ($k in ($Want.Keys | Sort-Object)) {
+    $h = @($Have.Keys | Where-Object { Test-SamePath $_ $k })
+    if ($h.Count -ne 1) { $out.Add("${k}: esta en $WantLabel y no en $HaveLabel"); continue }
+    if ($Want[$k] -ne $Have[$h[0]]) { $out.Add("${k}: difiere, en $WantLabel es $($Want[$k]) y en $HaveLabel es $($Have[$h[0]])") }
+  }
+  foreach ($k in ($Have.Keys | Sort-Object)) {
+    if (-not @($Want.Keys | Where-Object { Test-SamePath $_ $k }).Count) { $out.Add("${k}: esta en $HaveLabel y no en $WantLabel") }
+  }
+  $out.ToArray()
+}
+
+# A chain of sources for successive `broker backend add` calls, judged as `others_match_installed` will judge each one,
+# on the signed values only. Each link is @{ Source; Sha256; Backend }: its SHA256SUMS must hash to Sha256, and the trio
+# it adds is the one its DECLARED backend names (`<b>`, `<b>.conf`, `<b>.json`), never inferred from which files are
+# new. Link 1's other backends must equal the install tree under -InstallRoot, re-hashed now; link k+1's must equal link
+# k's whole `backends\`. Returns @{ Lines; Refusals; InstallCount; InstallDigest }: the install's digest is the SHA-256
+# of its sorted `hash  path` lines, so two runs of the check compare in one value.
+function Test-BrokerSourceChain([string]$InstallRoot, [object[]]$Links) {
+  $lines = [Collections.Generic.List[string]]::new(); $refusals = [Collections.Generic.List[string]]::new()
+  $tree = Get-BrokerTreePins $InstallRoot
+  foreach ($r in $tree.Refusals) { $refusals.Add("instalado: $r") }
+  $sorted = ($tree.Pins.Keys | Sort-Object | ForEach-Object { "$($tree.Pins[$_])  $_" }) -join "`n"
+  $installDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sorted)))
+  $lines.Add("instalado: $InstallRoot\backends, $($tree.Pins.Count) archivos, huella del arbol $installDigest")
+  $previous = $tree.Pins; $previousLabel = 'el arbol instalado'
+  for ($i = 0; $i -lt $Links.Count; $i++) {
+    $l = $Links[$i]; $n = $i + 1
+    if ("$($l.Backend)" -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z') { $refusals.Add("eslabon ${n}: '$($l.Backend)' no es un nombre de backend"); break }
+    try { $pins = Read-BrokerSourceBasePins $l.Source $l.Sha256 } catch { $refusals.Add("eslabon ${n}: $_"); break }
+    $trio = @{}; $others = @{}
+    foreach ($k in $pins.Keys) {
+      $inTrio = (Test-SamePath $k "backends\$($l.Backend).conf") -or (Test-SamePath $k "backends\$($l.Backend).json") -or
+        $k.StartsWith("backends\$($l.Backend)\", [StringComparison]::OrdinalIgnoreCase)
+      if ($inTrio) { $trio[$k] = $pins[$k] } else { $others[$k] = $pins[$k] }
+    }
+    if (-not @($trio.Keys | Where-Object { Test-SamePath $_ "backends\$($l.Backend).conf" }).Count) { $refusals.Add("eslabon ${n}: no fija backends\$($l.Backend).conf, el backend que declara"); break }
+    $diff = @(Compare-BrokerPinSets $others $previous "los demas backends del eslabon $n" $previousLabel)
+    foreach ($d in $diff) { $refusals.Add("eslabon ${n}: $d") }
+    $lines.Add(("eslabon {0}: {1} agrega {2} ({3} archivos), sobre {4}: {5}" -f $n, $l.Sha256.ToUpperInvariant(), $l.Backend, $trio.Count, $previousLabel, $(if ($diff.Count) { "$($diff.Count) diferencia(s)" } else { 'iguales' })))
+    $previous = $pins; $previousLabel = "el eslabon $n entero"
+  }
+  [pscustomobject]@{ Lines = $lines.ToArray(); Refusals = $refusals.ToArray(); InstallCount = $tree.Pins.Count; InstallDigest = $installDigest }
+}
+
 # Reads the manifest of a source, re-hashes each top-level backend file it pins and judges those bytes.
 # -Copied lists the top-level backend files the generator COPIED from the install tree (`backends\<name>.conf|.json`).
 # Each must be in the manifest and byte-equal to its installed counterpart, which is read unelevated from the
@@ -1170,8 +1272,11 @@ function Test-BrokerSourceLoad([string]$Source, [string]$BrokerExe, $Roots = (Ge
 # judgement. A listed path with no installed counterpart, or one differing by a byte, is REFUSED and stays judged by the
 # library too. An absent or empty list judges every file against the library.
 # The list is written from an agent seat, which is why every one of those failures is a refusal and never a pass.
+# -CopiedPins (relative path -> SHA-256, from Read-BrokerSourceBasePins) replaces the installed tree as the counterpart
+# when the source was built on a signed previous source rather than on the install: a copy is then equal when it hashes
+# to its pin.
 # Returns @{ ManifestSha256; Files (rel -> sha256); Copied; SecretLines; Refusals }.
-function Test-BrokerInstallSource([string]$Source, $Roots = (Get-BrokerRoots), [string[]]$Copied = @(), [string[]]$Packaged = @()) {
+function Test-BrokerInstallSource([string]$Source, $Roots = (Get-BrokerRoots), [string[]]$Copied = @(), [string[]]$Packaged = @(), [hashtable]$CopiedPins) {
   $manifestPath = Join-Path $Source 'SHA256SUMS'
   $mbytes = [IO.File]::ReadAllBytes($manifestPath)
   $msha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($mbytes))
@@ -1196,6 +1301,13 @@ function Test-BrokerInstallSource([string]$Source, $Roots = (Get-BrokerRoots), [
     if ($rel -notmatch '^backends\\[^\\]+\.(conf|json)$') { $refusals.Add("${rel}: figura como copiado pero no es un archivo de primer nivel de backends\"); continue }
     $key = @($files.Keys | Where-Object { Test-SamePath $_ $rel })
     if ($key.Count -ne 1) { $refusals.Add("${rel}: figura como copiado pero el manifiesto no lo fija"); continue }
+    if ($CopiedPins) {
+      $pin = @($CopiedPins.Keys | Where-Object { Test-SamePath $_ $key[0] })
+      if ($pin.Count -ne 1) { $refusals.Add("${rel}: figura como copiado pero la base firmada no lo fija"); continue }
+      if ($hashes[$key[0]] -ne $CopiedPins[$pin[0]]) { $refusals.Add("${rel}: figura como copiado pero difiere de la base firmada"); continue }
+      $equalCopies.Add($key[0])
+      continue
+    }
     $installed = Join-Path $Roots.Install $key[0]
     if (-not [IO.File]::Exists($installed)) { $refusals.Add("${rel}: figura como copiado pero no hay $installed con que compararlo"); continue }
     try { $ibytes = [IO.File]::ReadAllBytes($installed) } catch { $refusals.Add("${rel}: no se pudo leer $installed ($($_.Exception.Message))"); continue }

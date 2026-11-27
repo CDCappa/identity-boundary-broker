@@ -37,6 +37,11 @@
 # its pin, and its `.conf` generated from the entry. Leave it out until its key can be in the service's store, for the
 # same reason as a Node program.
 #
+# `-FromSource <previous source> -FromSourceSha256 <its manifest digest>` builds the next link of a CHAIN of adds: the
+# other backends are copied from the previous source's `backends\`, the tree the install holds once that source is
+# enabled, because `backend add` demands the installed backends byte for byte. The previous folder is never trusted:
+# its SHA256SUMS must hash to the signed digest, and the copy is judged against those pins before anything is added.
+#
 # `-Probe` builds the rollback arm's source: the installed backends COPIED as
 # `-FromInstalled` copies them, plus the `probe` backend fixed in the library, which `broker backend add` accepts and the
 # service's load refuses. Its load is judged both ways: refused for the probe's reason only, and passing without it.
@@ -81,6 +86,12 @@ param(
   # never re-staged, because a re-stage is not byte-identical (the interpreter's .pyc, pip's launchers and RECORD files
   # differ per run, measured 2026-11-10: 527 of 9181 files) and add refuses any difference in a serving backend.
   [Parameter(ParameterSetName = 'Build')][switch]$FromInstalled,
+  # A source for the NEXT `broker backend add` of a chain: the other backends are copied from the PREVIOUS source's
+  # `backends\` rather than from the install, because the install will hold exactly that tree once the previous one is
+  # enabled. -FromSourceSha256 is the previous source's manifest digest, the value the signer approved: the previous
+  # folder is agent-writable, so its SHA256SUMS must hash to it, and the copy is judged file by file against its pins.
+  [Parameter(ParameterSetName = 'Build')][string]$FromSource,
+  [Parameter(ParameterSetName = 'Build')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$FromSourceSha256,
   # Backends of this source that ship as OPTIONAL packages (`packages\<b>\`, added later by `ibb-setup --add`), never
   # installed with the core. The whole source is judged first, so the account check covers the core and every package
   # together; then each named backend's trio moves out, gets its own manifest, and the core is judged again alone.
@@ -135,7 +146,12 @@ $pyPins = if ($PythonProgram) { Get-BrokerPythonProgramTable $PythonProgram }
 $pyInputs = if ($PythonProgram) { Read-BrokerPythonProgramInputs $pyPins }
 # The Node program's entry; its tree builder reads every pinned input once when it writes the tree.
 $nodePins = if ($NodeProgram) { Get-BrokerNodeProgramTable $NodeProgram }
-$stagesPython = $PSCmdlet.ParameterSetName -eq 'Build' -and (-not $FromInstalled -or $PythonProgram)
+if ($FromSource -and $FromInstalled) { throw '-FromSource y -FromInstalled se excluyen: la base es la fuente anterior o el arbol instalado, no los dos' }
+if ([bool]$FromSource -ne [bool]$FromSourceSha256) { throw '-FromSource va con -FromSourceSha256, la huella firmada de su manifiesto' }
+# The previous source's pins, read and checked against the signed digest before anything is written.
+$basePins = if ($FromSource) { Read-BrokerSourceBasePins $FromSource $FromSourceSha256 }
+$fromBase = [bool]$FromInstalled -or [bool]$FromSource
+$stagesPython = $PSCmdlet.ParameterSetName -eq 'Build' -and (-not $fromBase -or $PythonProgram)
 if ($stagesPython -and -not $PythonNupkg) { throw '-PythonNupkg falta: esta fuente arma un interprete (sin -FromInstalled, o con -PythonProgram)' }
 if (-not $Out) {
   $Out = [IO.Path]::Combine((Get-BrokerWorkRoot), "broker-install-source-$(Get-Date -Format 'yyyyMMdd-HHmmss')")
@@ -156,14 +172,14 @@ $replacing = $PSCmdlet.ParameterSetName -eq 'Replace'
 if ($replacing -and $BrokerPythonProgramNames -cnotcontains $Replace) {
   throw "-Replace $Replace`: este generador solo arma el reemplazo de $($BrokerPythonProgramNames -join ', ')"
 }
-$copyInstalled = $FromInstalled -or $Probe -or $replacing
+$copyInstalled = $fromBase -or $Probe -or $replacing
 $copied = @()
 if ($copyInstalled) {
   $newOnes = @(@{ PythonProgram = [bool]$PythonProgram; NodeProgram = [bool]$NodeProgram; SshAgent = [bool]$SshAgent; ApiKey = [bool]$ApiKey }.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object Key)
-  if ($FromInstalled -and $newOnes.Count -eq 0) { throw '-FromInstalled arma la fuente de un backend nuevo; va con -PythonProgram, -NodeProgram, -SshAgent o -ApiKey (la sonda es -Probe)' }
+  if ($fromBase -and $newOnes.Count -eq 0) { throw '-FromInstalled y -FromSource arman la fuente de un backend nuevo; van con -PythonProgram, -NodeProgram, -SshAgent o -ApiKey (la sonda es -Probe)' }
   # `broker backend add` takes one backend at a time (its pending folder holds one).
-  if ($FromInstalled -and $newOnes.Count -gt 1) { throw "-FromInstalled agrega un backend por vez, no $($newOnes -join ' y ')" }
-  $installed = Join-Path $roots.Install 'backends'
+  if ($fromBase -and $newOnes.Count -gt 1) { throw "-FromInstalled y -FromSource agregan un backend por vez, no $($newOnes -join ' y ')" }
+  $installed = if ($FromSource) { Join-Path $FromSource 'backends' } else { Join-Path $roots.Install 'backends' }
   if ($replacing) {
     # The broker's own rule (`add_mode`): --replace changes a SERVING backend, which its .conf in backends\ marks.
     foreach ($n in $Replace, "$Replace.conf") {
@@ -178,6 +194,15 @@ if ($copyInstalled) {
   [void][IO.Directory]::CreateDirectory($Out)
   $rc = & (Join-Path ([Environment]::SystemDirectory) 'robocopy.exe') $installed (Join-Path $Out 'backends') /E /COPY:D /XJ /R:0 /W:0 /NJH /NJS /NDL /NFL /NP
   if ($LASTEXITCODE -ge 8) { throw "robocopy del arbol instalado salio con $LASTEXITCODE" }
+  # The copy of a previous source is judged here, before the new backend writes anything into backends\: these bytes,
+  # not the previous folder, are what the next steps read.
+  if ($FromSource) {
+    $baseRefusals = @(Get-BrokerCopyBaseRefusals $Out $basePins)
+    if ($baseRefusals.Count) {
+      $baseRefusals | ForEach-Object { "  $_" }
+      throw "la copia de backends\ de $FromSource no es la base firmada ($FromSourceSha256); no se armo nada instalable"
+    }
+  }
   # The top-level backend files this run COPIED, enumerated from the install tree (never from the source): the check
   # judges them by byte equality with what serves. A replace regenerates its one .conf, so that file
   # is generated, not copied, and stays judged by the library.
@@ -270,7 +295,7 @@ if (-not $copyInstalled) {
 $printed = & $broker manifest $Out 2>&1
 if ($LASTEXITCODE -ne 0) { $printed; throw "broker manifest salio con $LASTEXITCODE" }
 
-$r = Test-BrokerInstallSource $Out $roots -Copied $copied
+$r = Test-BrokerInstallSource $Out $roots -Copied $copied -CopiedPins $basePins
 if ($r.Refusals.Count) {
   Remove-Item -LiteralPath (Join-Path $Out 'SHA256SUMS') -Force
   Show-Result $r $Out
@@ -332,6 +357,10 @@ $report = @(
     "Fuente de instalacion del broker, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'), repo $Repo en $head"
     "broker.exe (el instalador; su copia elevada debe hashear igual): $(& $hash $broker)"
     "relay.exe: $(& $hash $relay)"
+  }
+  if ($FromSource) {
+    "BASE: los demas backends se copiaron de $FromSource, cuyo SHA256SUMS hashea $($FromSourceSha256.ToUpperInvariant()) (la fuente anterior de la cadena, firmada);"
+    "  la copia se juzgo archivo por archivo contra esos $($basePins.Count) pines. Esta fuente se instala solo despues de habilitar la anterior."
   }
   ''
   Show-Result $r $Out
