@@ -62,7 +62,8 @@ pub fn parse_release<'a>(manifest: &'a str, broker_sha256: &str) -> Result<Relea
     let broker = parse_sha256(broker_sha256.trim())
         .ok_or("the release's broker.exe digest is not 64 hexadecimal digits")?;
     let mut files = vec![(broker, PathBuf::from(BROKER))];
-    // `parse_manifest` admits only relay.exe and backends\..., so no manifest entry can also be broker.exe.
+    // `parse_manifest` admits only relay.exe, handout.exe, reviewed-packages.txt and backends\..., so no manifest entry
+    // can also be broker.exe.
     for (hash, entry) in install::parse_manifest(manifest)? {
         files.push((hash, entry.relative()));
     }

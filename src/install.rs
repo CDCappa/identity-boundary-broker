@@ -1,7 +1,7 @@
 //! `broker install` and `broker uninstall`: each one elevated act, run from a copy of `broker.exe` outside the install
 //! tree.
 //!
-//! Install takes a source directory holding `relay.exe`, `backends\<backend>.conf`, an optional
+//! Install takes a source directory holding `relay.exe`, an optional `handout.exe`, `backends\<backend>.conf`, an optional
 //! `backends\<backend>.json`, each backend's program tree under `backends\<backend>\`, and a manifest, `SHA256SUMS`
 //! (one `<sha256>  <path>` line per file), whose own SHA-256 the administrator gives on the command line. Every file
 //! is read once, checked against the manifest, and the checked bytes are written. `broker.exe` is not in the manifest:
@@ -19,7 +19,8 @@
 //!
 //! A backend is added to a live install in two elevated acts: `backend add` checks a source exactly
 //! as install does, refuses unless every OTHER backend in it equals the installed one byte for byte, and lands only the
-//! named backend under `<install>\pending\` with its data folder; `backend enable` refuses unless every secret its
+//! named backend under `<install>\pending\` with its data folder (and the source's `handout.exe` beside the relay when
+//! the install has none, never replacing one); `backend enable` refuses unless every secret its
 //! configuration names is stored or incoming, then stops the service, moves it into `backends\`, starts the service and
 //! requires RUNNING, moving it back and restarting the service on any failure.
 //!
@@ -73,6 +74,9 @@ use crate::{
 
 pub const MANIFEST: &str = "SHA256SUMS";
 pub const RELAY: &str = "relay.exe";
+/// The hand-out client, optional in a manifest. It lands beside the relay, in the tree only administrators write, so
+/// no process of the user can replace the program that receives a value between two windows.
+pub const HANDOUT: &str = "handout.exe";
 /// The release's reviewed packages, `<package manifest SHA-256>  <backend>` per line, the list `ibb-setup` embeds. The
 /// install copies it into the admin-only install tree, where `backend add --package` reads it: only a package on it may
 /// run outside an AppContainer.
@@ -187,6 +191,8 @@ pub fn state_tree_sddl(service_sid: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     Relay,
+    /// `handout.exe` (`HANDOUT`), optional.
+    Handout,
     /// `reviewed-packages.txt` (`REVIEWED_PACKAGES`), optional.
     ReviewedPackages,
     /// `backends\<backend>.conf`.
@@ -202,6 +208,7 @@ impl Entry {
     pub fn relative(&self) -> PathBuf {
         match self {
             Entry::Relay => PathBuf::from(RELAY),
+            Entry::Handout => PathBuf::from(HANDOUT),
             Entry::ReviewedPackages => PathBuf::from(REVIEWED_PACKAGES),
             Entry::Backend(name) => Path::new("backends").join(format!("{name}.conf")),
             Entry::BackendParams(name) => Path::new("backends").join(format!("{name}.json")),
@@ -230,6 +237,9 @@ fn parse_entry(path: &str) -> Option<Entry> {
     if path.eq_ignore_ascii_case(RELAY) {
         return Some(Entry::Relay);
     }
+    if path.eq_ignore_ascii_case(HANDOUT) {
+        return Some(Entry::Handout);
+    }
     if path.eq_ignore_ascii_case(REVIEWED_PACKAGES) {
         return Some(Entry::ReviewedPackages);
     }
@@ -250,9 +260,9 @@ fn parse_entry(path: &str) -> Option<Entry> {
 }
 
 /// Parses a manifest: `<64 hex digits>  <path>` per line, `/` or `\` in the path. It must name the relay once and at
-/// least one backend; a path that is none of `relay.exe`, `backends\<backend>.conf`, `backends\<backend>.json` and
-/// `backends\<backend>\<path>`, one named twice in any letter case, or a `.json` with no `.conf` of its backend, is an
-/// error.
+/// least one backend; a path that is none of `relay.exe`, `handout.exe`, `reviewed-packages.txt`,
+/// `backends\<backend>.conf`, `backends\<backend>.json` and `backends\<backend>\<path>`, one named twice in any letter
+/// case, or a `.json` with no `.conf` of its backend, is an error.
 pub fn parse_manifest(text: &str) -> Result<Vec<([u8; 32], Entry)>, String> {
     let out = parse_manifest_lines(text)?;
     if !out.iter().any(|(_, e)| *e == Entry::Relay) {
@@ -277,7 +287,7 @@ pub fn parse_package_manifest(text: &str, backend: &str) -> Result<Vec<([u8; 32]
     for (_, e) in &out {
         let own = match e {
             Entry::Backend(n) | Entry::BackendParams(n) | Entry::BackendFile { backend: n, .. } => n == backend,
-            Entry::Relay | Entry::ReviewedPackages => false,
+            Entry::Relay | Entry::Handout | Entry::ReviewedPackages => false,
         };
         if !own {
             return Err(format!(
@@ -320,7 +330,7 @@ fn parse_manifest_lines(text: &str) -> Result<Vec<([u8; 32], Entry)>, String> {
         let hash = parse_sha256(hash).ok_or(format!("line {n}: not a SHA-256 digest"))?;
         let path = path.replace('/', "\\");
         let entry = parse_entry(&path).ok_or(format!(
-            "line {n}: `{path}` is none of {RELAY}, {REVIEWED_PACKAGES}, backends\\<backend>.conf, \
+            "line {n}: `{path}` is none of {RELAY}, {HANDOUT}, {REVIEWED_PACKAGES}, backends\\<backend>.conf, \
              backends\\<backend>.json and backends\\<backend>\\<path>"
         ))?;
         if !seen.insert(entry.relative().to_string_lossy().to_ascii_lowercase()) {
@@ -352,10 +362,13 @@ fn files_under(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), St
     Ok(())
 }
 
-/// The manifest for `dir`: the relay, the reviewed package list when the release has one, and everything under
-/// `backends\`, in a stable order.
+/// The manifest for `dir`: the relay, the hand-out client and the reviewed package list when the release has them, and
+/// everything under `backends\`, in a stable order.
 pub fn write_manifest(dir: &Path) -> Result<String, String> {
     let mut files = vec![PathBuf::from(RELAY)];
+    if exists(&dir.join(HANDOUT)) {
+        files.push(PathBuf::from(HANDOUT));
+    }
     if exists(&dir.join(REVIEWED_PACKAGES)) {
         files.push(PathBuf::from(REVIEWED_PACKAGES));
     }
@@ -1148,7 +1161,44 @@ pub fn backend_add(source: &Path, manifest_sha256: &str, backend: &str, replace:
     let files = checked_source(source, manifest_sha256, &root)?;
     let (mine, others) = split_backend(&files, backend)?;
     others_match_installed(&root, &others, replace.then_some(backend))?;
-    add_to_pending(&root, &state, &pending, backend, replace, mine)
+    let landed = land_handout_if_absent(&root, &files)?;
+    if let Err(e) = add_to_pending(&root, &state, &pending, backend, replace, mine) {
+        if let Some(p) = &landed {
+            report_step(&format!("remove {}", p.display()), fs::remove_file(p).map_err(|e| e.to_string()));
+        }
+        return Err(e);
+    }
+    if let Some(p) = landed {
+        println!("placed {}: the install had no hand-out client", p.display());
+    }
+    Ok(())
+}
+
+/// The hand-out client a checked source carries, written beside the relay when the install has none, so an install
+/// made before the client existed receives it with its next `add`. A client the install already holds is never
+/// replaced, as `add` never replaces the relay. The written file is read back and compared with the checked bytes.
+/// Returns the path it created, so a later failure of the same `add` removes it.
+pub fn land_handout_if_absent(root: &Path, files: &[(PathBuf, Vec<u8>)]) -> Result<Option<PathBuf>, String> {
+    let Some((_, bytes)) = files.iter().find(|(p, _)| p.as_path() == Path::new(HANDOUT)) else {
+        return Ok(None);
+    };
+    let target = root.join(HANDOUT);
+    if exists(&target) {
+        return Ok(None);
+    }
+    write_new(&target, bytes)?;
+    let back = fs::read(&target).map_err(|e| format!("{}: {e}", target.display()));
+    match back.and_then(|b| Ok(sha256(&b)? == sha256(bytes)?)) {
+        Ok(true) => Ok(Some(target)),
+        Ok(false) => {
+            report_step(&format!("remove {}", target.display()), fs::remove_file(&target).map_err(|e| e.to_string()));
+            Err(format!("{}: does not hold the checked bytes after the write", target.display()))
+        }
+        Err(e) => {
+            report_step(&format!("remove {}", target.display()), fs::remove_file(&target).map_err(|e| e.to_string()));
+            Err(e)
+        }
+    }
 }
 
 /// `broker backend add --package`: one optional backend of a release, shipped as its own package (`parse_package_manifest`),
@@ -2744,6 +2794,45 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_may_name_the_handout_client_once_and_never_needs_it() {
+        let m = parse_manifest(&format!("{H}  relay.exe\n{H}  handout.exe\n{H}  backends/g.conf\n")).unwrap();
+        let entries: Vec<_> = m.into_iter().map(|(_, e)| e).collect();
+        assert_eq!(entries, [Entry::Relay, Entry::Handout, Entry::Backend("g".into())]);
+        assert_eq!(Entry::Handout.relative(), Path::new("handout.exe"));
+        // Optional: a manifest without it parses, as every source made before the client did.
+        assert!(parse_manifest(&format!("{H}  relay.exe\n{H}  backends/g.conf\n")).is_ok());
+        // Named twice in any letter case, or under backends\, it is refused.
+        assert!(parse_manifest(&format!("{H}  relay.exe\n{H}  handout.exe\n{H}  HANDOUT.EXE\n{H}  backends/g.conf\n")).is_err());
+        assert!(parse_manifest(&format!("{H}  relay.exe\n{H}  backends/handout.exe\n{H}  backends/g.conf\n")).is_err());
+    }
+
+    #[test]
+    fn add_places_the_handout_client_only_where_the_install_has_none() {
+        let root = std::env::temp_dir().join(format!("land-handout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let with = vec![(PathBuf::from(HANDOUT), b"client v2".to_vec()), (PathBuf::from(r"backends\g.conf"), b"x".to_vec())];
+        let without = vec![(PathBuf::from(r"backends\g.conf"), b"x".to_vec())];
+        // A source without the client places nothing.
+        let none = land_handout_if_absent(&root, &without);
+        let none_exists = exists(&root.join(HANDOUT));
+        // An install without the client receives the source's bytes.
+        let placed = land_handout_if_absent(&root, &with);
+        let placed_bytes = fs::read(root.join(HANDOUT)).ok();
+        // An install that holds one keeps it: add never replaces the client, as it never replaces the relay.
+        fs::write(root.join(HANDOUT), b"client v1").unwrap();
+        let kept = land_handout_if_absent(&root, &with);
+        let kept_bytes = fs::read(root.join(HANDOUT)).ok();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(none, Ok(None));
+        assert!(!none_exists);
+        assert_eq!(placed, Ok(Some(root.join(HANDOUT))));
+        assert_eq!(placed_bytes.as_deref(), Some(&b"client v2"[..]));
+        assert_eq!(kept, Ok(None));
+        assert_eq!(kept_bytes.as_deref(), Some(&b"client v1"[..]));
+    }
+
+    #[test]
     fn a_package_holds_its_own_trio_and_nothing_else() {
         let ok = parse_package_manifest(
             &format!("{H}  backends/vt.conf\n{H}  backends/vt.json\n{H}  backends/vt/node.exe\n{H}  backends/vt/lib/a.js\n"),
@@ -2754,6 +2843,7 @@ mod tests {
         // Each path outside the trio is refused, the ones that belong to no backend included.
         for bad in [
             format!("{H}  backends/vt.conf\n{H}  relay.exe\n"),
+            format!("{H}  backends/vt.conf\n{H}  handout.exe\n"),
             format!("{H}  backends/vt.conf\n{H}  backends/other.conf\n"),
             format!("{H}  backends/vt.conf\n{H}  backends/other/x.dll\n"),
             format!("{H}  backends/vt.conf\n{H}  backends/other.json\n"),
@@ -3045,6 +3135,26 @@ mod tests {
         let (hash, text) = (hash.unwrap(), text.unwrap());
         assert_eq!(hash, to_hex(&sha256(text.as_bytes()).unwrap()));
         assert!(text.lines().any(|l| l.ends_with(r"  backends\files\bin\y.exe")), "{text}");
+        assert!(!text.lines().any(|l| l.ends_with("  handout.exe")), "{text}");
+    }
+
+    #[test]
+    fn a_written_manifest_pins_the_handout_client_when_the_source_has_it() {
+        let dir = std::env::temp_dir().join(format!("install-manifest-handout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("backends")).unwrap();
+        fs::write(dir.join(RELAY), b"relay").unwrap();
+        fs::write(dir.join(HANDOUT), b"client").unwrap();
+        fs::write(dir.join("backends").join("db.conf"), b"kind = handout\nsecret = DB_PASSWORD\nenv = PGPASSWORD\n").unwrap();
+        let hash = write_manifest(&dir);
+        let text = fs::read_to_string(dir.join(MANIFEST));
+        let checked = hash.clone().and_then(|h| checked_source(&dir, &h, Path::new(r"C:\Program Files\x")));
+        fs::remove_dir_all(&dir).unwrap();
+        let text = text.unwrap();
+        let client = format!("{}  handout.exe", to_hex(&sha256(b"client").unwrap()));
+        assert!(text.lines().any(|l| l == client), "{text}");
+        let files = checked.unwrap();
+        assert!(files.iter().any(|(p, b)| p.as_path() == Path::new(HANDOUT) && b.as_slice() == b"client"));
     }
 
     #[test]
