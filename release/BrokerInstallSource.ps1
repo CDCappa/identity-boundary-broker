@@ -901,6 +901,97 @@ function Get-BrokerNodeProgramTreeRefusals([Parameter(Mandatory)]$Pins, [hashtab
   ,$out
 }
 
+# The HAND-OUT confs: a `kind = handout` conf names one stored value the broker hands to ONE program the client starts
+# through `handout.exe`, in one variable of that program's environment. No program, no folder and no parameter file.
+# Each entry of the profile's `BrokerHandouts` list holds:
+# - `Backend`, the conf's name, which is also the name the client asks for.
+# - `SecretStore`, the stored name of the value. It may never be a value a backend runs on: a store that starts with any
+#   other backend's stored-name prefix, in any letter case, refuses here, as the service refuses it at its start
+#   (`config::load`). So the refusal comes before an install rather than after it.
+# - `Env`, the one variable the started program receives the value in.
+# - `ArmCeilingMinutes`: `$null` for a value handed out whenever the client asks, or the longest window `broker arm
+#   --handout` may open. A window may not outlast a backend's own: the generator writes no `broker.conf`, so every
+#   install it builds for runs the broker's default ceiling, `$BrokerHandoutMaxCeiling`.
+# The conf is generated whole from the entry and judged by equality.
+$BrokerHandouts = @(Get-BrokerProfileValue 'BrokerHandouts')
+$BrokerHandoutNames = @($BrokerHandouts | ForEach-Object { $_.Backend })
+$BrokerHandoutFields = @('Backend', 'SecretStore', 'Env', 'ArmCeilingMinutes')
+# `arm::DEFAULT_CEILING_MINUTES`, the ceiling an install whose `broker.conf` names none runs.
+$BrokerHandoutMaxCeiling = 120
+# `config::BUILT_ENV`: the variables the broker builds for every program it starts, which no conf may set.
+$BrokerBuiltEnv = @('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'PATH', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP')
+
+# The entry of one hand-out of the profile, by its name. Throws when the profile has no such hand-out.
+function Get-BrokerHandoutTable([string]$Backend) {
+  $t = @($BrokerHandouts | Where-Object { $_.Backend -ceq $Backend })
+  if ($t.Count -ne 1) { throw "el perfil no tiene un hand-out '$Backend' (tiene: $($BrokerHandoutNames -join ', '))" }
+  $t[0]
+}
+
+# The refusals of one entry. None means the entry holds.
+function Get-BrokerHandoutPinRefusals([Parameter(Mandatory)]$Pins) {
+  $out = [Collections.Generic.List[string]]::new()
+  if ($Pins -isnot [Collections.IDictionary]) { $out.Add('la entrada no es un mapa'); return ,$out }
+  $missing = @($BrokerHandoutFields | Where-Object { -not $Pins.Contains($_) })
+  if ($missing.Count) { $out.Add("a la entrada le faltan los campos $($missing -join ', ')"); return ,$out }
+  foreach ($k in $Pins.Keys) { if ($BrokerHandoutFields -cnotcontains $k) { $out.Add("el campo '$k' no va en un hand-out") } }
+  $b = $Pins.Backend
+  if ("$b" -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z') { $out.Add("el hand-out '$b' no es un nombre de backend") }
+  $taken = @($BrokerProbeBackend, $BrokerProgramBackend, $BrokerParamsBackend) + @(if ($BrokerAmbits) { $BrokerAmbits.Keys }) +
+    $BrokerSshAgentBackends + $BrokerApiKeyBackendNames + $BrokerPythonProgramNames + $BrokerNodeProgramNames
+  if ($taken -ccontains $b) { $out.Add("el hand-out '$b' ya es el nombre de otro backend de la fuente") }
+  if (@($BrokerHandouts | Where-Object { $_.Backend -ceq $b }).Count -gt 1) { $out.Add("el perfil tiene mas de un hand-out llamado '$b'") }
+  $s = "$($Pins.SecretStore)"
+  # The broker's own shape for a stored name (`is_env_name`).
+  if ($s -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add("SecretStore '$s' no es un nombre guardado que el broker acepte") }
+  else {
+    # No backend's secret or seed. Every stored name of a backend carries its prefix, so a store under
+    # any prefix of the profile is refused, compared in upper case because the store is case-insensitive.
+    $upper = $s.ToUpperInvariant()
+    foreach ($p in (Get-BrokerOtherStorePrefixes '')) {
+      if ($upper.StartsWith("$p".ToUpperInvariant(), [StringComparison]::Ordinal)) { $out.Add("SecretStore '$s' lleva el prefijo '$p' de otro backend; un hand-out nunca entrega el secreto ni la semilla de un backend") }
+    }
+    # One conf per stored value: the broker hands a value out only when ONE hand-out names it.
+    $same = @($BrokerHandouts | Where-Object { "$($_.SecretStore)".ToUpperInvariant() -ceq $upper })
+    if ($same.Count -gt 1) { $out.Add("SecretStore '$s' lo nombra mas de un hand-out") }
+  }
+  $e = "$($Pins.Env)"
+  if ($e -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add("Env '$e' no es un nombre de variable") }
+  elseif ($BrokerBuiltEnv -contains $e.ToUpperInvariant()) { $out.Add("Env '$e' es una variable que el broker arma para cada programa") }
+  $c = $Pins.ArmCeilingMinutes
+  if ($null -ne $c) {
+    if (-not ($c -is [int] -or $c -is [long]) -or $c -lt 1 -or $c -gt $BrokerHandoutMaxCeiling) {
+      $out.Add("ArmCeilingMinutes '$c' no es un entero de 1 a $BrokerHandoutMaxCeiling (el techo del broker)")
+    }
+  }
+  ,$out
+}
+
+function New-BrokerHandoutConf([Parameter(Mandatory)]$Pins) {
+  $bad = Get-BrokerHandoutPinRefusals $Pins
+  if ($bad.Count) { throw "el hand-out $($Pins.Backend) no se sostiene: $($bad -join '; ')" }
+  $lines = @(
+    "# $($Pins.Backend) - generated by the install source from its profile entry; change the entry, never this file."
+    'kind = handout'
+    "secret = $($Pins.SecretStore)"
+    "env = $($Pins.Env)"
+  )
+  if ($null -ne $Pins.ArmCeilingMinutes) { $lines += 'armed = yes'; $lines += "arm-ceiling-minutes = $($Pins.ArmCeilingMinutes)" }
+  ($lines + '') -join "`n"
+}
+
+# Judges a hand-out's `.conf` against its entry: it must be exactly the generated one. Returns the refusals.
+function Get-BrokerHandoutConfRefusals([string]$Rel, [string]$Text, [Parameter(Mandatory)]$Pins) {
+  $out = [Collections.Generic.List[string]]::new()
+  try { $want = New-BrokerHandoutConf $Pins } catch { $out.Add("${Rel}: $($_.Exception.Message)"); return ,$out }
+  if ($Text -cne $want) {
+    $got = @($Text -split "`n"); $exp = @($want -split "`n")
+    $i = 0; while ($i -lt [Math]::Min($got.Count, $exp.Count) -and $got[$i] -ceq $exp[$i]) { $i++ }
+    $out.Add("${Rel}: difiere del generado, desde la linea $($i + 1); se espera '$(if ($i -lt $exp.Count) { $exp[$i] })'")
+  }
+  ,$out
+}
+
 # Reads a file once and checks it against its pin; returns the bytes. Throws on a mismatch.
 function Read-PinnedBytes([string]$File, [string]$Pin) {
   $bytes = [IO.File]::ReadAllBytes($File)
@@ -968,7 +1059,7 @@ function Get-BrokerAmbitRefusals([hashtable]$Files, $Roots, [string[]]$ManifestP
   $companions = @($jsons.Keys) + @($ManifestPaths | ForEach-Object { if ($_ -match '^backends\\([^\\]+)\\') { $Matches[1] } }) | Sort-Object -Unique
   foreach ($c in $companions) { if (-not $confs.ContainsKey($c)) { $out.Add("backends\${c}: no tiene backends\$c.conf; el broker lo rechaza al cargar la configuracion") } }
   foreach ($b in $confs.Keys) {
-    if ($b -ceq $BrokerProbeBackend -or $BrokerSshAgentBackends -ccontains $b -or $BrokerApiKeyBackendNames -ccontains $b -or $BrokerPythonProgramNames -ccontains $b -or $BrokerNodeProgramNames -ccontains $b) { continue }
+    if ($b -ceq $BrokerProbeBackend -or $BrokerSshAgentBackends -ccontains $b -or $BrokerApiKeyBackendNames -ccontains $b -or $BrokerPythonProgramNames -ccontains $b -or $BrokerNodeProgramNames -ccontains $b -or $BrokerHandoutNames -ccontains $b) { continue }
     if (-not $BrokerAmbits.Contains($b)) { $out.Add("backends\$b.conf: ese backend no esta en la tabla de ambitos") }
   }
   foreach ($b in $BrokerAmbits.Keys) { if (-not $confs.ContainsKey($b) -and $Packaged -cnotcontains $b) { $out.Add("backends\$b.conf: falta en la fuente") } }
@@ -1025,6 +1116,22 @@ function Get-BrokerAmbitRefusals([hashtable]$Files, $Roots, [string[]]$ManifestP
       catch { $out.Add($_.Exception.Message) }
     }
     if ($jsons.ContainsKey($nb)) { $out.Add("backends\$nb.json: un programa Node no lleva archivo de parametros") }
+  }
+  # Each hand-out is optional the same way: the service stops when its value is missing from the store. Present, its conf
+  # is the one generated from its own entry, and it has no parameter file and no folder.
+  foreach ($pins in $BrokerHandouts) {
+    $hb = $pins.Backend
+    if (-not $confs.ContainsKey($hb)) { continue }
+    $rel = $confs[$hb]
+    if (-not $copy.Contains($rel)) {
+      try { $htext = ConvertFrom-StrictUtf8 $Files[$rel] $rel; foreach ($r in (Get-BrokerHandoutConfRefusals $rel $htext $pins)) { $out.Add($r) } }
+      catch { $out.Add($_.Exception.Message) }
+    }
+    if ($jsons.ContainsKey($hb)) { $out.Add("backends\$hb.json: un hand-out no lleva archivo de parametros") }
+    $tree = "backends\$hb\"
+    if (@($ManifestPaths | Where-Object { $_.StartsWith($tree, [StringComparison]::OrdinalIgnoreCase) }).Count) {
+      $out.Add("${tree}: un hand-out no lleva carpeta de programa")
+    }
   }
   # The probe, when present: its conf judged here, its tree pinned by Test-BrokerInstallSource. That the rest of the
   # source is exactly the install is `backend add`'s own check (`others_match_installed`), not this one's.

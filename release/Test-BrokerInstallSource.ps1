@@ -108,6 +108,10 @@ $profileDoc = [ordered]@{
   BrokerApiKeyBackends = @()
   BrokerPythonPrograms = @()
   BrokerNodePrograms   = @()
+  BrokerHandouts       = @(
+    [ordered]@{ Backend = 'example-db'; SecretStore = 'EXAMPLE_DB_PASSWORD'; Env = 'PGPASSWORD'; ArmCeilingMinutes = $null }
+    [ordered]@{ Backend = 'example-token'; SecretStore = 'EXAMPLE_REPO_TOKEN'; Env = 'GH_TOKEN'; ArmCeilingMinutes = 15 }
+  )
 }
 $BrokerProfilePath = Join-Path $profileDir 'example-profile.json'
 [IO.File]::WriteAllText($BrokerProfilePath, ($profileDoc | ConvertTo-Json -Depth 10), $utf8)
@@ -520,6 +524,57 @@ Assert-Arm 'ssh-b-host-de-a'                 { param($f) $f[$sb] = $f[$sb] -repl
 Assert-Arm 'ssh-b-clave-importada'           { param($f) $f[$sb] = $f[$sb] -replace '(?m)^generated-key', "key = EX_SSH_B_X_SEED $($sshA.Keys[0].Fingerprint) x`ngenerated-key" } "${sb}: difiere del generado" -WithSshAgent
 Assert-Arm 'ssh-b-con-parametros'            { param($f) $f["backends\$($sshB.Backend).json"] = '{}' } 'un backend ssh-agent no lleva archivo de parametros' -WithSshAgent
 Assert-Arm 'ssh-b-solo'                      { param($f) $f[$sa] = $null } '' -WithSshAgent
+
+# The hand-out entries. The backend-secret rule first: a store under any backend's prefix, in any letter case, is refused, the
+# MCP secret, the imported seed and the generated seed alike. Each arm changes one field of a copy of a clean entry.
+$hoDb = $BrokerHandouts[0]; $hoTok = $BrokerHandouts[1]
+function Assert-HoPins([string]$Name, $Base, [scriptblock]$Mutate, [string]$Expect) {
+  $script:n++
+  $e = [ordered]@{}; foreach ($k in $Base.Keys) { $e[$k] = $Base[$k] }
+  if ($Mutate) { & $Mutate $e }
+  $bad = Get-BrokerHandoutPinRefusals $e; $joined = $bad -join ' | '
+  $ok = if ($Expect -eq '') { $bad.Count -eq 0 } else { $bad.Count -gt 0 -and $joined -like "*$Expect*" }
+  if (-not $ok) { $script:failed++ }
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+}
+Assert-HoPins 'ho-entrada-limpia'              $hoDb  $null ''
+Assert-HoPins 'ho-entrada-armada-limpia'       $hoTok $null ''
+Assert-HoPins 'ho-secreto-de-backend-mcp'      $hoDb  { param($e) $e.SecretStore = 'EX_A_CLIENT_SECRET' } "lleva el prefijo 'EX_A_'"
+Assert-HoPins 'ho-semilla-importada-minusculas' $hoDb { param($e) $e.SecretStore = 'ex_ssh_a_one_seed' } "lleva el prefijo 'EX_SSH_A_'"
+Assert-HoPins 'ho-semilla-generada'            $hoDb  { param($e) $e.SecretStore = 'EX_SSH_B_DEPLOY_SEED' } "lleva el prefijo 'EX_SSH_B_'"
+Assert-HoPins 'ho-store-mal-formado'           $hoDb  { param($e) $e.SecretStore = 'DB PASSWORD' } 'no es un nombre guardado'
+Assert-HoPins 'ho-env-del-broker'              $hoDb  { param($e) $e.Env = 'Path' } 'arma para cada programa'
+Assert-HoPins 'ho-env-mal-formado'             $hoDb  { param($e) $e.Env = 'PG-PASSWORD' } 'no es un nombre de variable'
+Assert-HoPins 'ho-techo-sobre-el-del-broker'   $hoTok { param($e) $e.ArmCeilingMinutes = 121 } 'no es un entero de 1 a 120'
+Assert-HoPins 'ho-techo-cero'                  $hoTok { param($e) $e.ArmCeilingMinutes = 0 } 'no es un entero de 1 a 120'
+Assert-HoPins 'ho-techo-como-texto'            $hoTok { param($e) $e.ArmCeilingMinutes = '15' } 'no es un entero de 1 a 120'
+Assert-HoPins 'ho-techo-en-el-limite'          $hoTok { param($e) $e.ArmCeilingMinutes = 120 } ''
+Assert-HoPins 'ho-campo-de-mas'                $hoDb  { param($e) $e['Extra'] = 1 } "el campo 'Extra' no va en un hand-out"
+Assert-HoPins 'ho-campo-faltante'              $hoDb  { param($e) $e.Remove('ArmCeilingMinutes') } 'le faltan los campos ArmCeilingMinutes'
+Assert-HoPins 'ho-nombre-de-otro-backend'      $hoDb  { param($e) $e.Backend = 'example-ssh-a' } 'ya es el nombre de otro backend'
+Assert-HoPins 'ho-nombre-mal-formado'          $hoDb  { param($e) $e.Backend = 'Example_DB' } 'no es un nombre de backend'
+# One conf per stored value: a second entry naming the first one's store in another letter case refuses.
+$savedHo = $BrokerHandouts
+$BrokerHandouts = @($hoDb, [ordered]@{ Backend = 'example-db-two'; SecretStore = 'example_db_password'; Env = 'DB_PASS'; ArmCeilingMinutes = $null })
+$dupe = Get-BrokerHandoutPinRefusals $BrokerHandouts[1]
+$BrokerHandouts = $savedHo
+Write-Cell 'ho-store-de-dos-hand-outs' (($dupe -join ' | ') -like '*lo nombra mas de un hand-out*') $(if ($dupe.Count) { $dupe -join ' | ' } else { 'pasa' })
+# The generated confs: an unarmed one carries no arm line, an armed one carries both.
+$genDb = New-BrokerHandoutConf $hoDb; $genTok = New-BrokerHandoutConf $hoTok
+Write-Cell 'ho-conf-sin-armar' ($genDb -cnotmatch 'armed' -and $genDb -cmatch "(?m)^secret = EXAMPLE_DB_PASSWORD$" -and $genDb -cmatch "(?m)^env = PGPASSWORD$") ($genDb -replace "`n", ' / ')
+Write-Cell 'ho-conf-armada' ($genTok -cmatch "(?m)^armed = yes$" -and $genTok -cmatch "(?m)^arm-ceiling-minutes = 15$") ($genTok -replace "`n", ' / ')
+# A source carrying the hand-outs: each conf judged by equality with its entry, with no parameter file and no folder.
+$hd = 'backends\example-db.conf'; $ht = 'backends\example-token.conf'
+$addHo = { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb; $f[$ht] = New-BrokerHandoutConf $hoTok }
+Assert-Arm 'ho-fuente-limpia'                  $addHo ''
+Assert-Arm 'ho-fuente-un-solo-hand-out'        { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb } ''
+Assert-Arm 'ho-conf-con-otra-variable'         { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'env = PGPASSWORD', 'env = POSTGRES_PASSWORD' } "${hd}: difiere del generado"
+Assert-Arm 'ho-conf-con-secreto-de-backend'    { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'secret = EXAMPLE_DB_PASSWORD', 'secret = EX_A_CLIENT_SECRET' } "${hd}: difiere del generado"
+Assert-Arm 'ho-conf-armada-sin-ventana'        { param($f) & $addHo $f; $f[$ht] = ($f[$ht] -split "`n" | Where-Object { $_ -notlike 'arm*' }) -join "`n" } "${ht}: difiere del generado"
+Assert-Arm 'ho-conf-fuera-del-perfil'          { param($f) & $addHo $f; $f['backends\example-other.conf'] = "kind = handout`nsecret = EXAMPLE_OTHER`nenv = OTHER`n" } 'example-other.conf: ese backend no esta'
+Assert-Arm 'ho-con-parametros'                 { param($f) & $addHo $f; $f['backends\example-db.json'] = '{}' } 'un hand-out no lleva archivo de parametros'
+Assert-Arm 'ho-con-carpeta'                    { param($f) & $addHo $f; $f['backends\example-db\x.exe'] = [byte[]](0x4D, 0x5A) } 'un hand-out no lleva carpeta de programa'
+Assert-Arm 'ho-con-cliente-en-la-raiz'         { param($f) & $addHo $f; $f['handout.exe'] = [byte[]](0x4D, 0x5A) } ''
 
 # A source COPIED from the install: a listed copy is judged by byte equality with the installed tree
 # and only then left out of the library's content judgement. The installed tree here is a scratch folder (roots
@@ -1114,6 +1169,32 @@ $fired = @(Get-ChildItem -LiteralPath $gitMarks -File | ForEach-Object Name)
 $caught = $fired.Count -gt 0
 $n++; if (-not $caught) { $failed++ }
 '{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-git-del-clone-sin-banderas', $(if ($caught) { "la config del repo corrio: $($fired -join ', ')" } else { 'no corrio nada; el brazo no distingue las banderas' })
+. $lib
+
+# Eighth sabotaged copy: the hand-out's prefix comparison never true. A backend's secret must then pass as a hand-out's
+# store - else the arm never reached the backend-secret rule.
+$needle = 'if ($upper.StartsWith("$p".ToUpperInvariant(), [StringComparison]::Ordinal)) {'
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: la condicion de prefijo de los hand-outs no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+$sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-handout-prefix.ps1'
+[IO.File]::WriteAllText($sabotaged, $text.Replace($needle, 'if ($false) {'), $utf8)
+. $sabotaged
+$e = [ordered]@{}; foreach ($k in $hoDb.Keys) { $e[$k] = $hoDb[$k] }; $e.SecretStore = 'EX_A_CLIENT_SECRET'
+$bad = Get-BrokerHandoutPinRefusals $e
+$caught = $bad.Count -eq 0
+$n++; if (-not $caught) { $failed++ }
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-secreto-de-backend', $(if ($caught) { 'el secreto de un backend paso como hand-out con la condicion anulada' } else { $bad -join ' | ' })
+. $lib
+
+# Ninth sabotaged copy: the hand-out conf's equality judge never called. A conf with another variable must then pass.
+$needle = 'foreach ($r in (Get-BrokerHandoutConfRefusals $rel $htext $pins)) { $out.Add($r) }'
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: el juez del conf de los hand-outs no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+$sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-handout-conf.ps1'
+[IO.File]::WriteAllText($sabotaged, $text.Replace($needle, ''), $utf8)
+. $sabotaged
+$r = Test-BrokerInstallSource (New-Source 'saboteado-deja-pasar-conf-de-hand-out' { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'env = PGPASSWORD', 'env = POSTGRES_PASSWORD' }) $roots
+$caught = $r.Refusals.Count -eq 0
+$n++; if (-not $caught) { $failed++ }
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-conf-de-hand-out', $(if ($caught) { 'el conf cambiado paso con el juez anulado' } else { $r.Refusals -join ' | ' })
 . $lib
 
 Remove-Item -LiteralPath $scratch -Recurse -Force

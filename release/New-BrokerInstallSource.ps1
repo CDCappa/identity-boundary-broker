@@ -37,6 +37,10 @@
 # its pin, and its `.conf` generated from the entry. Leave it out until its key can be in the service's store, for the
 # same reason as a Node program.
 #
+# `-Handout <name> -HandoutSha256 <h>` adds that hand-out conf of the profile's `BrokerHandouts` list (`backends\<name>.conf`
+# only), generated from its entry, and carries `handout.exe` from its hash folder. `-HandoutSha256` alone carries the
+# client without a conf. Leave a hand-out out until its value can be in the service's store, for the same reason.
+#
 # `-FromSource <previous source> -FromSourceSha256 <its manifest digest>` builds the next link of a CHAIN of adds: the
 # other backends are copied from the previous source's `backends\`, the tree the install holds once that source is
 # enabled, because `backend add` demands the installed backends byte for byte. The previous folder is never trusted:
@@ -82,6 +86,11 @@ param(
   [Parameter(ParameterSetName = 'Build')][string]$SshAgent,
   # The name of the one-key program backend to add, one of the profile's `BrokerApiKeyBackends` entries.
   [Parameter(ParameterSetName = 'Build')][string]$ApiKey,
+  # The name of the hand-out conf to add, one of the profile's `BrokerHandouts` entries. It needs -HandoutSha256.
+  [Parameter(ParameterSetName = 'Build')][string]$Handout,
+  # The handout.exe a new source carries, from its own hash folder like the relay. `broker backend add` places it beside
+  # the relay when the install has none, and never replaces one the install holds.
+  [Parameter(ParameterSetName = 'Build')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$HandoutSha256,
   # A source for `broker backend add` over the LIVE install: the installed backends are COPIED from the install tree,
   # never re-staged, because a re-stage is not byte-identical (the interpreter's .pyc, pip's launchers and RECORD files
   # differ per run, measured 2026-11-10: 527 of 9181 files) and add refuses any difference in a serving backend.
@@ -146,6 +155,9 @@ $pyPins = if ($PythonProgram) { Get-BrokerPythonProgramTable $PythonProgram }
 $pyInputs = if ($PythonProgram) { Read-BrokerPythonProgramInputs $pyPins }
 # The Node program's entry; its tree builder reads every pinned input once when it writes the tree.
 $nodePins = if ($NodeProgram) { Get-BrokerNodeProgramTable $NodeProgram }
+# The hand-out's entry. A hand-out without its client would serve a pipe nobody on this machine can ask.
+$hoPins = if ($Handout) { Get-BrokerHandoutTable $Handout }
+if ($Handout -and -not $HandoutSha256) { throw '-Handout va con -HandoutSha256: la fuente lleva handout.exe, y backend add lo coloca si la instalacion no lo tiene' }
 if ($FromSource -and $FromInstalled) { throw '-FromSource y -FromInstalled se excluyen: la base es la fuente anterior o el arbol instalado, no los dos' }
 if ([bool]$FromSource -ne [bool]$FromSourceSha256) { throw '-FromSource va con -FromSourceSha256, la huella firmada de su manifiesto' }
 # The previous source's pins, read and checked against the signed digest before anything is written.
@@ -175,8 +187,8 @@ if ($replacing -and $BrokerPythonProgramNames -cnotcontains $Replace) {
 $copyInstalled = $fromBase -or $Probe -or $replacing
 $copied = @()
 if ($copyInstalled) {
-  $newOnes = @(@{ PythonProgram = [bool]$PythonProgram; NodeProgram = [bool]$NodeProgram; SshAgent = [bool]$SshAgent; ApiKey = [bool]$ApiKey }.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object Key)
-  if ($fromBase -and $newOnes.Count -eq 0) { throw '-FromInstalled y -FromSource arman la fuente de un backend nuevo; van con -PythonProgram, -NodeProgram, -SshAgent o -ApiKey (la sonda es -Probe)' }
+  $newOnes = @(@{ PythonProgram = [bool]$PythonProgram; NodeProgram = [bool]$NodeProgram; SshAgent = [bool]$SshAgent; ApiKey = [bool]$ApiKey; Handout = [bool]$Handout }.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object Key)
+  if ($fromBase -and $newOnes.Count -eq 0) { throw '-FromInstalled y -FromSource arman la fuente de un backend nuevo; van con -PythonProgram, -NodeProgram, -SshAgent, -ApiKey o -Handout (la sonda es -Probe)' }
   # `broker backend add` takes one backend at a time (its pending folder holds one).
   if ($fromBase -and $newOnes.Count -gt 1) { throw "-FromInstalled y -FromSource agregan un backend por vez, no $($newOnes -join ' y ')" }
   $installed = if ($FromSource) { Join-Path $FromSource 'backends' } else { Join-Path $roots.Install 'backends' }
@@ -186,7 +198,7 @@ if ($copyInstalled) {
       if (-not (Test-Path -LiteralPath (Join-Path $installed $n))) { throw "el backend $Replace no esta sirviendo (falta $n); un reemplazo cambia uno que sirve" }
     }
   } else {
-    $adding = if ($Probe) { $BrokerProbeBackend } elseif ($SshAgent) { $sshPins.Backend } elseif ($ApiKey) { $apiPins.Backend } elseif ($NodeProgram) { $nodePins.Backend } else { $pyPins.Backend }
+    $adding = if ($Probe) { $BrokerProbeBackend } elseif ($SshAgent) { $sshPins.Backend } elseif ($ApiKey) { $apiPins.Backend } elseif ($NodeProgram) { $nodePins.Backend } elseif ($Handout) { $hoPins.Backend } else { $pyPins.Backend }
     foreach ($n in $adding, "$adding.conf") {
       if (Test-Path -LiteralPath (Join-Path $installed $n)) { throw "el backend $adding ya esta instalado ($n)" }
     }
@@ -217,6 +229,8 @@ if ($copyInstalled) {
   }
 }
 Copy-Item -LiteralPath $relay -Destination (Join-Path $Out 'relay.exe')
+$handoutExe = if ($HandoutSha256) { Get-PinnedBrokerBinary 'handout.exe' $HandoutSha256 }
+if ($handoutExe) { Copy-Item -LiteralPath $handoutExe -Destination (Join-Path $Out 'handout.exe') }
 
 if ($Probe) {
   $tree = Join-Path $Out "backends\$BrokerProbeBackend"
@@ -268,6 +282,9 @@ if ($ApiKey) {
   [void][IO.Directory]::CreateDirectory($apiTree)
   [IO.File]::WriteAllBytes((Join-Path $apiTree $apiPins.Program), $apiProgram)
   [IO.File]::WriteAllText((Join-Path $Out "backends\$($apiPins.Backend).conf"), (New-BrokerApiKeyConf $apiPins $roots), $utf8)
+}
+if ($Handout) {
+  [IO.File]::WriteAllText((Join-Path $Out "backends\$($hoPins.Backend).conf"), (New-BrokerHandoutConf $hoPins), $utf8)
 }
 $nodePackages = 0
 if ($NodeProgram) {
@@ -358,6 +375,7 @@ $report = @(
     "broker.exe (el instalador; su copia elevada debe hashear igual): $(& $hash $broker)"
     "relay.exe: $(& $hash $relay)"
   }
+  if ($handoutExe) { "handout.exe (backend add lo coloca junto al relay si la instalacion no tiene uno): $(& $hash $handoutExe)" }
   if ($FromSource) {
     "BASE: los demas backends se copiaron de $FromSource, cuyo SHA256SUMS hashea $($FromSourceSha256.ToUpperInvariant()) (la fuente anterior de la cadena, firmada);"
     "  la copia se juzgo archivo por archivo contra esos $($basePins.Count) pines. Esta fuente se instala solo despues de habilitar la anterior."
