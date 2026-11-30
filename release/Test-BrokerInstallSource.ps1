@@ -17,7 +17,7 @@ $scratch = [IO.Path]::Combine([IO.Path]::GetTempPath(), "broker-install-source-t
 [void][IO.Directory]::CreateDirectory($scratch)
 # Positive control on the destination: the scratch exists, is under temp, and is nowhere near the repository's tree.
 if (-not (Test-Path -LiteralPath $scratch) -or $scratch.StartsWith((Split-Path -Parent $PSScriptRoot), [StringComparison]::OrdinalIgnoreCase)) {
-  Write-Output "CONTROL: el scratch $scratch no es una carpeta nueva fuera del repositorio"; exit 2
+  Write-Output "CONTROL: the scratch $scratch is not a new folder outside the repository"; exit 2
 }
 $roots = [pscustomobject]@{ Install = 'C:\Program Files\identity-boundary-broker'; State = 'C:\ProgramData\identity-boundary-broker' }
 $utf8 = New-Object Text.UTF8Encoding($false)
@@ -177,37 +177,37 @@ function Assert-Arm([string]$Name, [scriptblock]$Mutate, [string]$Expect, [scrip
   $joined = $r.Refusals -join ' | '
   $ok = if ($Expect -eq '') { $r.Refusals.Count -eq 0 } else { $r.Refusals.Count -gt 0 -and $joined -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'passes' })
 }
 
 $gwB = 'backends\example-gw-b.conf'; $gwA = 'backends\example-gw-a.conf'
 $json = "backends\$BrokerParamsBackend.json"
 
-Assert-Arm 'limpia'                       $null ''
+Assert-Arm 'clean'                       $null ''
 # A backend of the table may be missing from the core only when it ships as a package, and only that one.
-Assert-Arm 'paquete-ausente-sin-declarar'  { param($f) $f[$gwB] = $null } 'example-gw-b.conf: falta en la fuente'
-Assert-Arm 'paquete-ausente-declarado'     { param($f) $f[$gwB] = $null } '' -Packaged 'example-gw-b'
-Assert-Arm 'paquete-no-exime-a-otro'       { param($f) $f[$gwB] = $null; $f[$gwA] = $null } 'example-gw-a.conf: falta en la fuente' -Packaged 'example-gw-b'
-Assert-Arm 'b-lee-secretos-de-a'          { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_', 'EX_A_' } 'no lleva el prefijo EX_B_'
-Assert-Arm 'prefijo-ajeno-en-minusculas'  { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_CLIENT_ID', 'ex_a_client_id' } 'no lleva el prefijo EX_B_'
-Assert-Arm 'prefijo-propio-en-minusculas' { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_CLIENT_ID', 'ex_b_client_id' } ''
-Assert-Arm 'secreto-guardado-bajo-el-rol' { param($f) $f[$gwA] = $f[$gwA] -replace 'GOOGLE_OAUTH_CLIENT_ID from EX_A_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_ID' } 'no lleva el prefijo EX_A_'
-Assert-Arm 'secret-con-otra-mayuscula'    { param($f) $f[$gwA] = $f[$gwA] -creplace '(?m)^secret = GOOGLE_OAUTH_CLIENT_SECRET', 'Secret = GOOGLE_OAUTH_CLIENT_SECRET' } "no es la clave 'secret'"
-Assert-Arm 'arg-con-otra-mayuscula'       { param($f) $f[$gwA] = $f[$gwA] -creplace '(?m)^arg = --context', 'Arg = --context' } "no es la clave 'arg'"
-Assert-Arm 'secret-mal-formado'          { param($f) $f[$gwA] = $f[$gwA] -replace ' from EX_A_CLIENT_ID', ' to EX_A_CLIENT_ID' } "ni 'NAME from STORED_NAME'"
-Assert-Arm 'sin-secretos'                 { param($f) $f[$gwA] = ($f[$gwA] -split "`n" | Where-Object { $_ -notlike 'secret*' }) -join "`n" } 'no inyecta ningun secreto'
-Assert-Arm 'contexto-cruzado'             { param($f) $f[$gwB] = $f[$gwB] -replace 'arg = example_b', 'arg = example_a' } "su ambito es 'example_b'"
-Assert-Arm 'contexto-dos-veces'           { param($f) $f[$gwA] = $f[$gwA] + "arg = --context`narg = example_a`n" } '--context aparece 2 veces'
-Assert-Arm 'contexto-con-igual'           { param($f) $f[$gwA] = $f[$gwA] -replace "arg = --context`narg = example_a", 'arg = --context=example_a' } '--context=valor'
-Assert-Arm 'adjuntos-cruzados'            { param($f) $f[$json] = $f[$json] -replace 'data\\\\example-gw-b', 'data\\example-gw-a' } "no en la carpeta de datos de example-gw-b"
-Assert-Arm 'puerto-compartido'            { param($f) $f[$json] = $f[$json] -replace '"8002"', '"8001"' } 'comparten el puerto 8001'
-Assert-Arm 'contexto-ajeno-en-parametros' { param($f) $f[$json] = $f[$json] -replace 'example_b', 'otro_contexto' } "no esta en la tabla de ambitos"
-Assert-Arm 'backend-de-mas'               { param($f) $f['backends\example-gw-otro.conf'] = $f[$gwA] } 'example-gw-otro.conf: ese backend no esta'
-Assert-Arm 'backend-faltante'             { param($f) $f[$gwB] = $null } 'example-gw-b.conf: falta'
-Assert-Arm 'conf-con-bom'                 { param($f) $f[$gwA] = [char]0xFEFF + $f[$gwA] } 'empieza con BOM'
-Assert-Arm 'cambio-despues-del-manifiesto' $null 'no coincide con el manifiesto' { param($d) [IO.File]::AppendAllText((Join-Path $d $gwB), "secret = X from EX_A_CLIENT_ID`n") }
+Assert-Arm 'package-absent-undeclared'  { param($f) $f[$gwB] = $null } 'example-gw-b.conf: missing from the source'
+Assert-Arm 'package-absent-declared'     { param($f) $f[$gwB] = $null } '' -Packaged 'example-gw-b'
+Assert-Arm 'package-exempts-no-other'       { param($f) $f[$gwB] = $null; $f[$gwA] = $null } 'example-gw-a.conf: missing from the source' -Packaged 'example-gw-b'
+Assert-Arm 'b-reads-secrets-of-a'          { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_', 'EX_A_' } 'does not carry the prefix EX_B_'
+Assert-Arm 'foreign-prefix-lowercase'  { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_CLIENT_ID', 'ex_a_client_id' } 'does not carry the prefix EX_B_'
+Assert-Arm 'own-prefix-lowercase' { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_CLIENT_ID', 'ex_b_client_id' } ''
+Assert-Arm 'secret-stored-under-the-role' { param($f) $f[$gwA] = $f[$gwA] -replace 'GOOGLE_OAUTH_CLIENT_ID from EX_A_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_ID' } 'does not carry the prefix EX_A_'
+Assert-Arm 'secret-other-letter-case'    { param($f) $f[$gwA] = $f[$gwA] -creplace '(?m)^secret = GOOGLE_OAUTH_CLIENT_SECRET', 'Secret = GOOGLE_OAUTH_CLIENT_SECRET' } "is not the key 'secret'"
+Assert-Arm 'arg-other-letter-case'       { param($f) $f[$gwA] = $f[$gwA] -creplace '(?m)^arg = --context', 'Arg = --context' } "is not the key 'arg'"
+Assert-Arm 'secret-malformed'          { param($f) $f[$gwA] = $f[$gwA] -replace ' from EX_A_CLIENT_ID', ' to EX_A_CLIENT_ID' } "nor 'NAME from STORED_NAME'"
+Assert-Arm 'no-secrets'                 { param($f) $f[$gwA] = ($f[$gwA] -split "`n" | Where-Object { $_ -notlike 'secret*' }) -join "`n" } 'injects no secret'
+Assert-Arm 'context-crossed'             { param($f) $f[$gwB] = $f[$gwB] -replace 'arg = example_b', 'arg = example_a' } "its ambit is 'example_b'"
+Assert-Arm 'context-twice'           { param($f) $f[$gwA] = $f[$gwA] + "arg = --context`narg = example_a`n" } '--context appears 2 times'
+Assert-Arm 'context-with-equals'           { param($f) $f[$gwA] = $f[$gwA] -replace "arg = --context`narg = example_a", 'arg = --context=example_a' } '--context=value'
+Assert-Arm 'attachments-crossed'            { param($f) $f[$json] = $f[$json] -replace 'data\\\\example-gw-b', 'data\\example-gw-a' } "not in the data folder of example-gw-b"
+Assert-Arm 'port-shared'            { param($f) $f[$json] = $f[$json] -replace '"8002"', '"8001"' } 'share the port 8001'
+Assert-Arm 'foreign-context-in-parameters' { param($f) $f[$json] = $f[$json] -replace 'example_b', 'other_context' } "is not in the ambit table"
+Assert-Arm 'backend-extra'               { param($f) $f['backends\example-gw-other.conf'] = $f[$gwA] } 'example-gw-other.conf: that backend is not'
+Assert-Arm 'backend-missing'             { param($f) $f[$gwB] = $null } 'example-gw-b.conf: missing'
+Assert-Arm 'conf-with-bom'                 { param($f) $f[$gwA] = [char]0xFEFF + $f[$gwA] } 'starts with a BOM'
+Assert-Arm 'change-after-the-manifest' $null 'does not match the manifest' { param($d) [IO.File]::AppendAllText((Join-Path $d $gwB), "secret = X from EX_A_CLIENT_ID`n") }
 
-Assert-Arm 'arbol-sin-su-conf'            $null 'no tiene backends\google-workspace.conf' { param($d)
+Assert-Arm 'tree-without-its-conf'            $null 'has no backends\google-workspace.conf' { param($d)
   Rename-Item -LiteralPath (Join-Path $d "backends\$BrokerProgramBackend") -NewName 'google-workspace'
   $lines = foreach ($f in (Get-ChildItem -LiteralPath $d -Recurse -File | Where-Object Name -ne 'SHA256SUMS' | Sort-Object FullName)) {
     "$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($f.FullName))).ToLowerInvariant())  $($f.FullName.Substring($d.Length + 1))"
@@ -249,44 +249,44 @@ function Assert-PyPins([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   $bad = Get-BrokerPythonProgramPinRefusals $e; $joined = $bad -join ' | '
   $ok = if ($Expect -eq '') { $bad.Count -eq 0 } else { $bad.Count -gt 0 -and $joined -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'passes' })
 }
 function Write-Cell([string]$Name, [bool]$Ok, [string]$Text) {
   $script:n++
   if (-not $Ok) { $script:failed++ }
   '{0,-4} {1,-44} {2}' -f ($(if ($Ok) { 'ok' } else { 'FAIL' })), $Name, $Text
 }
-Assert-PyPins 'python-entrada-limpia'          $null ''
-Assert-PyPins 'python-campo-desconocido'       { param($e) $e['Extra'] = 1 } "el campo 'Extra' no va"
-Assert-PyPins 'python-campo-faltante'          { param($e) $e.Remove('Comments') } 'le faltan los campos Comments'
-Assert-PyPins 'python-env-es-secreto'          { param($e) $e.Env['EXAMPLE_TOKEN'] = 'x' } 'es la variable de un secreto'
-Assert-PyPins 'python-env-es-clone'            { param($e) $e.Env['EXAMPLE_CLONE_DIR'] = 'x' } 'es la variable del clone'
-Assert-PyPins 'python-secreto-fuera-del-prefijo' { param($e) $e.Secrets['EXAMPLE_TOKEN'] = 'EX_A_CLIENT_SECRET' } 'no lleva el prefijo EXAMPLE_PY_'
-Assert-PyPins 'python-armado-sin-env'          { param($e) $e.ArmedEnv['OTHER'] = '1' } 'no esta en Env'
-Assert-PyPins 'python-max-sessions-cero'       { param($e) $e.MaxSessions = 0 } "MaxSessions '0'"
-Assert-PyPins 'python-modulo-invalido'         { param($e) $e.Module = 'x;y' } 'no es un nombre de modulo'
-Assert-PyPins 'python-nombres-repetidos'       { param($e) $e.Files[0]['As'] = 'example_launcher.py' } 'mismo nombre'
-Assert-PyPins 'python-lock-ruta-absoluta'      { param($e) $e.Lock['Path'] = 'C:\x\lock.txt' } 'Path debe ser una ruta relativa'
-Assert-PyPins 'python-prefijo-pisado'          { param($e) $e.StorePrefix = 'EX_' } 'se pisa con'
-Assert-PyPins 'python-nombre-tomado'           { param($e) $e.Backend = $BrokerProgramBackend } 'ya es el nombre de otro backend'
-Assert-PyPins 'python-commit-corto'            { param($e) $e.Clone['Commit'] = 'abc' } 'no es un commit completo'
-Assert-PyPins 'python-comentario-multilinea'   { param($e) $e.Comments['Env'] = @("a`nb") } 'no es texto de una linea'
-Assert-PyPins 'python-env-openssl-conf'        { param($e) $e.Env['OPENSSL_CONF'] = 'x.cnf' } "Env: 'OPENSSL_CONF' es una variable del propio runtime (OPENSSL_*)"
-Assert-PyPins 'python-env-ssl-cert-file'       { param($e) $e.Env['SSL_CERT_FILE'] = 'x.pem' } "Env: 'SSL_CERT_FILE' es una variable del propio runtime (SSL_CERT_*)"
-Assert-PyPins 'python-armado-ssl-cert-dir'     { param($e) $e.Env['SSL_CERT_DIR'] = 'a'; $e.ArmedEnv['SSL_CERT_DIR'] = 'b' } "ArmedEnv: 'SSL_CERT_DIR' es una variable del propio runtime (SSL_CERT_*)"
-Assert-PyPins 'python-clone-ssl-cert-dir'      { param($e) $e.Clone['Env'] = 'SSL_CERT_DIR' } "Clone: 'SSL_CERT_DIR' es una variable del propio runtime (SSL_CERT_*)"
-Assert-PyPins 'python-secreto-openssl-conf'    { param($e) $e.Secrets.Remove('EXAMPLE_TOKEN'); $e.Secrets['OPENSSL_CONF'] = 'EXAMPLE_PY_TOKEN' } "Secrets: 'OPENSSL_CONF' es una variable del propio runtime (OPENSSL_*)"
-Assert-PyPins 'python-env-node-options-pasa'   { param($e) $e.Env['NODE_OPTIONS'] = 'x' } ''
+Assert-PyPins 'python-entry-clean'          $null ''
+Assert-PyPins 'python-field-unknown'       { param($e) $e['Extra'] = 1 } "the field 'Extra' does not belong"
+Assert-PyPins 'python-field-missing'          { param($e) $e.Remove('Comments') } 'is missing the fields Comments'
+Assert-PyPins 'python-env-is-secret'          { param($e) $e.Env['EXAMPLE_TOKEN'] = 'x' } 'is the variable of a secret'
+Assert-PyPins 'python-env-is-clone'            { param($e) $e.Env['EXAMPLE_CLONE_DIR'] = 'x' } 'is the clone''s variable'
+Assert-PyPins 'python-secret-outside-the-prefix' { param($e) $e.Secrets['EXAMPLE_TOKEN'] = 'EX_A_CLIENT_SECRET' } 'does not carry the prefix EXAMPLE_PY_'
+Assert-PyPins 'python-armed-without-env'          { param($e) $e.ArmedEnv['OTHER'] = '1' } 'is not in Env'
+Assert-PyPins 'python-max-sessions-zero'       { param($e) $e.MaxSessions = 0 } "MaxSessions '0'"
+Assert-PyPins 'python-module-invalid'         { param($e) $e.Module = 'x;y' } 'is not a Python module name'
+Assert-PyPins 'python-names-repeated'       { param($e) $e.Files[0]['As'] = 'example_launcher.py' } 'same name'
+Assert-PyPins 'python-lock-absolute-path'      { param($e) $e.Lock['Path'] = 'C:\x\lock.txt' } 'Path must be a path relative'
+Assert-PyPins 'python-prefix-overlapped'          { param($e) $e.StorePrefix = 'EX_' } 'overlaps'
+Assert-PyPins 'python-name-taken'           { param($e) $e.Backend = $BrokerProgramBackend } 'is already the name of another backend'
+Assert-PyPins 'python-commit-short'            { param($e) $e.Clone['Commit'] = 'abc' } 'is not a full commit'
+Assert-PyPins 'python-comment-multiline'   { param($e) $e.Comments['Env'] = @("a`nb") } 'is not single-line text'
+Assert-PyPins 'python-env-openssl-conf'        { param($e) $e.Env['OPENSSL_CONF'] = 'x.cnf' } "Env: 'OPENSSL_CONF' is a variable of the runtime itself (OPENSSL_*)"
+Assert-PyPins 'python-env-ssl-cert-file'       { param($e) $e.Env['SSL_CERT_FILE'] = 'x.pem' } "Env: 'SSL_CERT_FILE' is a variable of the runtime itself (SSL_CERT_*)"
+Assert-PyPins 'python-armed-ssl-cert-dir'     { param($e) $e.Env['SSL_CERT_DIR'] = 'a'; $e.ArmedEnv['SSL_CERT_DIR'] = 'b' } "ArmedEnv: 'SSL_CERT_DIR' is a variable of the runtime itself (SSL_CERT_*)"
+Assert-PyPins 'python-clone-ssl-cert-dir'      { param($e) $e.Clone['Env'] = 'SSL_CERT_DIR' } "Clone: 'SSL_CERT_DIR' is a variable of the runtime itself (SSL_CERT_*)"
+Assert-PyPins 'python-secret-openssl-conf'    { param($e) $e.Secrets.Remove('EXAMPLE_TOKEN'); $e.Secrets['OPENSSL_CONF'] = 'EXAMPLE_PY_TOKEN' } "Secrets: 'OPENSSL_CONF' is a variable of the runtime itself (OPENSSL_*)"
+Assert-PyPins 'python-env-node-options-passes'   { param($e) $e.Env['NODE_OPTIONS'] = 'x' } ''
 
 $BrokerPythonPrograms = @(New-PyEntry); $BrokerPythonProgramNames = @('example-py')
 $pyC = 'backends\example-py.conf'; $pyM = 'backends\example-py\example_launcher.py'
-Assert-Arm 'python-limpia'                     $null '' -WithPythonProgram
-Assert-Arm 'python-conf-cambiada'              { param($f) $f[$pyC] = $f[$pyC] -replace 'EXAMPLE_MODE=read', 'EXAMPLE_MODE=write' } 'difiere del generado' -WithPythonProgram
-Assert-Arm 'python-modulo-regenerado'          { param($f) $f[$pyM] = [byte[]]($f[$pyM] + [byte]0x0A) } 'el pin es' -WithPythonProgram
-Assert-Arm 'python-modulo-faltante'            { param($f) $f[$pyM] = $null } 'el manifiesto no lo fija' -WithPythonProgram
-Assert-Arm 'python-modulo-tras-manifiesto'     $null 'el pin es' { param($d) [IO.File]::AppendAllText((Join-Path $d $pyM), "`n") } -WithPythonProgram
-Assert-Arm 'python-sin-clone'                  { param($f) $f['backends\example-py\example-repo\pkg\__init__.py'] = $null } 'el clone no esta en el manifiesto' -WithPythonProgram
-Assert-Arm 'python-con-parametros'             { param($f) $f['backends\example-py.json'] = '{}' } 'no lleva archivo de parametros' -WithPythonProgram
+Assert-Arm 'python-clean'                     $null '' -WithPythonProgram
+Assert-Arm 'python-conf-changed'              { param($f) $f[$pyC] = $f[$pyC] -replace 'EXAMPLE_MODE=read', 'EXAMPLE_MODE=write' } 'differs from the generated one' -WithPythonProgram
+Assert-Arm 'python-module-regenerated'          { param($f) $f[$pyM] = [byte[]]($f[$pyM] + [byte]0x0A) } 'the pin is' -WithPythonProgram
+Assert-Arm 'python-module-missing'            { param($f) $f[$pyM] = $null } 'the manifest does not pin it' -WithPythonProgram
+Assert-Arm 'python-module-after-manifest'     $null 'the pin is' { param($d) [IO.File]::AppendAllText((Join-Path $d $pyM), "`n") } -WithPythonProgram
+Assert-Arm 'python-without-clone'                  { param($f) $f['backends\example-py\example-repo\pkg\__init__.py'] = $null } 'the clone is not in the manifest' -WithPythonProgram
+Assert-Arm 'python-with-parameters'             { param($f) $f['backends\example-py.json'] = '{}' } 'carries no parameter file' -WithPythonProgram
 
 # The three controls of a pinned input, on the inputs of the same entry:
 # - a file in the inputs folder that no pin names is never staged, because nothing lists that folder;
@@ -298,14 +298,14 @@ $in = Read-BrokerPythonProgramInputs $e
 $launcher = Resolve-BrokerProfileFile $e.Modules[0].Path
 $orig = [IO.File]::ReadAllBytes($launcher)
 [IO.File]::AppendAllText($launcher, "# changed after the check`n")
-if ([Linq.Enumerable]::SequenceEqual([byte[]][IO.File]::ReadAllBytes($launcher), [byte[]]$orig)) { Write-Output 'CONTROL: el modulo no cambio en disco'; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if ([Linq.Enumerable]::SequenceEqual([byte[]][IO.File]::ReadAllBytes($launcher), [byte[]]$orig)) { Write-Output 'CONTROL: the module did not change on disk'; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $w = Write-BrokerPythonProgramInputs $in (Join-Path $scratch 'py-work')
 $staged = @(Get-ChildItem -LiteralPath $w.Modules -File | ForEach-Object Name)
-Write-Cell 'python-archivo-plantado-ignorado' (($staged -join ',') -ceq 'example_launcher.py') "modulos escritos: $($staged -join ', ')"
+Write-Cell 'python-planted-file-ignored' (($staged -join ',') -ceq 'example_launcher.py') "modulos escritos: $($staged -join ', ')"
 $written = [IO.File]::ReadAllBytes((Join-Path $w.Modules 'example_launcher.py'))
-Write-Cell 'python-cambio-tras-el-chequeo' ([Linq.Enumerable]::SequenceEqual([byte[]]$written, [byte[]]$orig)) 'se escribe lo leido en el chequeo, no lo que hay ahora en disco'
+Write-Cell 'python-change-after-the-check' ([Linq.Enumerable]::SequenceEqual([byte[]]$written, [byte[]]$orig)) 'what the check read is written, not what is on disk now'
 $msg = $null; try { [void](Read-BrokerPythonProgramInputs $e) } catch { $msg = $_.Exception.Message }
-Write-Cell 'python-byte-cambiado-antes' ($null -ne $msg -and $msg -like '*el pin es*') $(if ($msg) { $msg } else { 'pasa' })
+Write-Cell 'python-byte-changed-before' ($null -ne $msg -and $msg -like '*the pin is*') $(if ($msg) { $msg } else { 'passes' })
 $BrokerPythonPrograms = $savedPy; $BrokerPythonProgramNames = $savedPyNames
 
 # Re-writes a source's manifest over every file it holds, so a change made after the first manifest is pinned and only
@@ -387,67 +387,67 @@ function Assert-NodePins([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   $bad = Get-BrokerNodeProgramPinRefusals $e; $joined = $bad -join ' | '
   $ok = if ($Expect -eq '') { $bad.Count -eq 0 } else { $bad.Count -gt 0 -and $joined -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'passes' })
 }
-Assert-NodePins 'node-entrada-limpia'            $null ''
-Assert-NodePins 'node-campo-desconocido'         { param($e) $e['Extra'] = 1 } "el campo 'Extra' no va"
-Assert-NodePins 'node-campo-faltante'            { param($e) $e.Remove('Comments') } 'le faltan los campos Comments'
-Assert-NodePins 'node-env-es-secreto'            { param($e) $e.Env['EXAMPLE_KEY'] = 'x' } 'es la variable de un secreto'
-Assert-NodePins 'node-secreto-fuera-del-prefijo' { param($e) $e.Secrets['EXAMPLE_KEY'] = 'EX_A_CLIENT_SECRET' } 'no lleva el prefijo EXAMPLE_NODE_'
-Assert-NodePins 'node-env-node-options'          { param($e) $e.Env['NODE_OPTIONS'] = '--require x.js' } "Env: 'NODE_OPTIONS' es una variable del propio runtime (NODE_*)"
-Assert-NodePins 'node-env-openssl-conf'          { param($e) $e.Env['OPENSSL_CONF'] = 'x.cnf' } "Env: 'OPENSSL_CONF' es una variable del propio runtime (OPENSSL_*)"
-Assert-NodePins 'node-env-ssl-cert-file'         { param($e) $e.Env['SSL_CERT_FILE'] = 'x.pem' } "Env: 'SSL_CERT_FILE' es una variable del propio runtime (SSL_CERT_*)"
-Assert-NodePins 'node-secreto-node-options'      { param($e) $e.Secrets.Remove('EXAMPLE_KEY'); $e.Secrets['NODE_OPTIONS'] = 'EXAMPLE_NODE_KEY' } "Secrets: 'NODE_OPTIONS' es una variable del propio runtime (NODE_*)"
-Assert-NodePins 'node-sin-secretos'            { param($e) $e.Secrets = [ordered]@{} } 'Secrets no es un mapa con al menos un secreto'
-Assert-NodePins 'node-prefijo-pisado'            { param($e) $e.StorePrefix = 'EX_' } 'se pisa con'
-Assert-NodePins 'node-nombre-tomado'             { param($e) $e.Backend = $BrokerProgramBackend } 'ya es el nombre de otro backend'
-Assert-NodePins 'node-zip-sha-minusculas'        { param($e) $e.Node['ZipSha256'] = $e.Node['ZipSha256'].ToLowerInvariant() } 'ZipSha256 no es un SHA-256 en mayusculas'
-Assert-NodePins 'node-campo-de-node-ajeno'       { param($e) $e.Node['Url'] = 'https://example.invalid/' } "Node: el campo 'Url' no va"
-Assert-NodePins 'node-entrada-del-zip-sube'      { param($e) $e.Node['ExeEntry'] = '../node.exe' } 'ExeEntry no es una entrada del zip'
-Assert-NodePins 'node-inputs-absoluta'           { param($e) $e.Inputs = 'C:\inputs' } 'Inputs debe ser una carpeta relativa'
-Assert-NodePins 'node-lock-ruta-absoluta'        { param($e) $e.Lock['Path'] = 'C:\x\package-lock.json' } 'Lock: Path debe ser una ruta relativa'
-Assert-NodePins 'node-entry-sale-de-la-app'      { param($e) $e.Entry = '..\outside.js' } 'no es una ruta dentro de la app'
-Assert-NodePins 'node-comentario-multilinea'     { param($e) $e.Comments['Env'] = @("a`nb") } 'no es texto de una linea'
-Assert-NodePins 'node-comentario-de-otro-campo'  { param($e) $e.Comments['Secrets'] = @('x') } "Comments: 'Secrets' no es un campo que lleve comentario"
+Assert-NodePins 'node-entry-clean'            $null ''
+Assert-NodePins 'node-field-unknown'         { param($e) $e['Extra'] = 1 } "the field 'Extra' does not belong"
+Assert-NodePins 'node-field-missing'            { param($e) $e.Remove('Comments') } 'is missing the fields Comments'
+Assert-NodePins 'node-env-is-secret'            { param($e) $e.Env['EXAMPLE_KEY'] = 'x' } 'is the variable of a secret'
+Assert-NodePins 'node-secret-outside-the-prefix' { param($e) $e.Secrets['EXAMPLE_KEY'] = 'EX_A_CLIENT_SECRET' } 'does not carry the prefix EXAMPLE_NODE_'
+Assert-NodePins 'node-env-node-options'          { param($e) $e.Env['NODE_OPTIONS'] = '--require x.js' } "Env: 'NODE_OPTIONS' is a variable of the runtime itself (NODE_*)"
+Assert-NodePins 'node-env-openssl-conf'          { param($e) $e.Env['OPENSSL_CONF'] = 'x.cnf' } "Env: 'OPENSSL_CONF' is a variable of the runtime itself (OPENSSL_*)"
+Assert-NodePins 'node-env-ssl-cert-file'         { param($e) $e.Env['SSL_CERT_FILE'] = 'x.pem' } "Env: 'SSL_CERT_FILE' is a variable of the runtime itself (SSL_CERT_*)"
+Assert-NodePins 'node-secret-node-options'      { param($e) $e.Secrets.Remove('EXAMPLE_KEY'); $e.Secrets['NODE_OPTIONS'] = 'EXAMPLE_NODE_KEY' } "Secrets: 'NODE_OPTIONS' is a variable of the runtime itself (NODE_*)"
+Assert-NodePins 'node-no-secrets'            { param($e) $e.Secrets = [ordered]@{} } 'Secrets is not a map with at least one secret'
+Assert-NodePins 'node-prefix-overlapped'            { param($e) $e.StorePrefix = 'EX_' } 'overlaps'
+Assert-NodePins 'node-name-taken'             { param($e) $e.Backend = $BrokerProgramBackend } 'is already the name of another backend'
+Assert-NodePins 'node-zip-sha-lowercase'        { param($e) $e.Node['ZipSha256'] = $e.Node['ZipSha256'].ToLowerInvariant() } 'ZipSha256 is not an uppercase SHA-256'
+Assert-NodePins 'node-foreign-node-field'       { param($e) $e.Node['Url'] = 'https://example.invalid/' } "Node: the field 'Url' does not belong"
+Assert-NodePins 'node-zip-entry-climbs-up'      { param($e) $e.Node['ExeEntry'] = '../node.exe' } 'ExeEntry is not an entry of the zip'
+Assert-NodePins 'node-inputs-absolute'           { param($e) $e.Inputs = 'C:\inputs' } 'Inputs must be a folder relative'
+Assert-NodePins 'node-lock-absolute-path'        { param($e) $e.Lock['Path'] = 'C:\x\package-lock.json' } 'Lock: Path must be a path relative'
+Assert-NodePins 'node-entry-leaves-the-app'      { param($e) $e.Entry = '..\outside.js' } 'is not a path inside the app'
+Assert-NodePins 'node-comment-multiline'     { param($e) $e.Comments['Env'] = @("a`nb") } 'is not single-line text'
+Assert-NodePins 'node-comment-of-another-field'  { param($e) $e.Comments['Secrets'] = @('x') } "Comments: 'Secrets' is not a field that takes a comment"
 
 $BrokerNodePrograms = @(New-NodeEntry); $BrokerNodeProgramNames = @('example-node')
 $ndC = 'backends\example-node.conf'; $ndApp = 'backends\example-node\app\node_modules\example-server'
-Assert-Arm 'node-limpia'                       $null '' -WithNodeProgram
-Assert-Arm 'node-conf-cambiada'                { param($f) $f[$ndC] = $f[$ndC] -replace 'EXAMPLE_TRANSPORT=stdio', 'EXAMPLE_TRANSPORT=http' } 'difiere del generado' -WithNodeProgram
-Assert-Arm 'node-node-options'                 { param($f) $f[$ndC] = $f[$ndC] + "env = NODE_OPTIONS=--require x.js`n" } 'difiere del generado' -WithNodeProgram
-Assert-Arm 'node-con-parametros'               { param($f) $f['backends\example-node.json'] = '{}' } 'un programa Node no lleva archivo de parametros' -WithNodeProgram
-Assert-Arm 'node-cambio-tras-manifiesto'       $null 'no coincide con el manifiesto' { param($d) [IO.File]::AppendAllText((Join-Path $d $ndC), "env = NODE_OPTIONS=x`n") } -WithNodeProgram
-Assert-Arm 'node-carpeta-logs'                 $null 'no lo hace ningun pin' { param($d)
+Assert-Arm 'node-clean'                       $null '' -WithNodeProgram
+Assert-Arm 'node-conf-changed'                { param($f) $f[$ndC] = $f[$ndC] -replace 'EXAMPLE_TRANSPORT=stdio', 'EXAMPLE_TRANSPORT=http' } 'differs from the generated one' -WithNodeProgram
+Assert-Arm 'node-node-options'                 { param($f) $f[$ndC] = $f[$ndC] + "env = NODE_OPTIONS=--require x.js`n" } 'differs from the generated one' -WithNodeProgram
+Assert-Arm 'node-with-parameters'               { param($f) $f['backends\example-node.json'] = '{}' } 'a Node program carries no parameter file' -WithNodeProgram
+Assert-Arm 'node-change-after-manifest'       $null 'does not match the manifest' { param($d) [IO.File]::AppendAllText((Join-Path $d $ndC), "env = NODE_OPTIONS=x`n") } -WithNodeProgram
+Assert-Arm 'node-logs-folder'                 $null 'no pin makes it' { param($d)
   [void][IO.Directory]::CreateDirectory((Join-Path $d "$ndApp\logs")); [IO.File]::WriteAllText((Join-Path $d "$ndApp\logs\server.log"), "x`n"); Update-Manifest $d } -WithNodeProgram
-Assert-Arm 'node-codigo-cambiado'              $null 'el manifiesto lo fija en' { param($d)
+Assert-Arm 'node-code-changed'              $null 'the manifest pins it at' { param($d)
   [IO.File]::AppendAllText((Join-Path $d "$ndApp\index.js"), "// x`n"); Update-Manifest $d } -WithNodeProgram
-Assert-Arm 'node-archivo-faltante'             $null 'lo hacen los pines y el manifiesto no lo fija' { param($d)
+Assert-Arm 'node-file-missing'             $null 'the pins make it and the manifest does not pin it' { param($d)
   Remove-Item -LiteralPath (Join-Path $d "$ndApp\index.js"); Update-Manifest $d } -WithNodeProgram
-Assert-Arm 'node-node-ajeno'                   $null 'node.exe: el manifiesto lo fija en' { param($d)
+Assert-Arm 'node-foreign-node'                   $null 'node.exe: the manifest pins it at' { param($d)
   [IO.File]::WriteAllBytes((Join-Path $d 'backends\example-node\node.exe'), [byte[]](0x4D, 0x5A)); Update-Manifest $d } -WithNodeProgram
 # An input changed after the source was built is never taken: the check rebuilds the tree from the inputs as they are
 # now, and a tarball that no longer meets the lock's sha512 makes that rebuild refuse.
-Assert-Arm 'node-entrada-cambiada-tras-armar'  $null 'no se pudo rehacer el arbol de example-node' { param($d) [IO.File]::WriteAllBytes($nodeTgz, [byte[]]($tgz + [byte]0)) } -WithNodeProgram
+Assert-Arm 'node-entry-changed-after-building'  $null 'could not rebuild the tree of example-node' { param($d) [IO.File]::WriteAllBytes($nodeTgz, [byte[]]($tgz + [byte]0)) } -WithNodeProgram
 [IO.File]::WriteAllBytes($nodeTgz, $tgz)
 
 # The three controls of a pinned input, on the inputs of the same entry:
 # - a tarball in the inputs folder that no lock entry names is never unpacked, because only the lock is read for names;
 # - the Node zip changed before the read is refused by its pin, and a tarball changed is refused by the lock's sha512.
 [IO.File]::WriteAllBytes((Join-Path $nodeIn 'tarballs\planted+planted-1.0.0.tgz'), (New-Tgz ([ordered]@{ 'index.js' = "console.log('planted')`n" })))
-$t = Join-Path $scratch 'node-tree-plantado'
+$t = Join-Path $scratch 'node-tree-planted'
 [void](New-BrokerNodeProgramTree (New-NodeEntry) $t)
 $made = @(Get-ChildItem -LiteralPath $t -Recurse -File | ForEach-Object { $_.FullName.Substring($t.Length + 1) } | Sort-Object)
 $expected = @('app\node_modules\example-server\index.js', 'app\node_modules\example-server\package.json', 'app\package-lock.json', 'app\package.json', 'node-LICENSE', 'node.exe')
-Write-Cell 'node-tarball-plantado-ignorado' (($made -join ',') -ceq ($expected -join ',')) "archivos escritos: $($made -join ', ')"
+Write-Cell 'node-planted-tarball-ignored' (($made -join ',') -ceq ($expected -join ',')) "files written: $($made -join ', ')"
 $zipBytes = [IO.File]::ReadAllBytes($nodeZip)
 [IO.File]::WriteAllBytes($nodeZip, [byte[]]($zipBytes + [byte]0))
 $msg = $null; try { [void](New-BrokerNodeProgramTree (New-NodeEntry) (Join-Path $scratch 'node-tree-zip')) } catch { $msg = $_.Exception.Message }
 [IO.File]::WriteAllBytes($nodeZip, $zipBytes)
-Write-Cell 'node-zip-cambiado-antes' ($null -ne $msg -and $msg -like '*el pin es*') $(if ($msg) { $msg } else { 'pasa' })
+Write-Cell 'node-zip-changed-before' ($null -ne $msg -and $msg -like '*the pin is*') $(if ($msg) { $msg } else { 'passes' })
 [IO.File]::WriteAllBytes($nodeTgz, [byte[]]($tgz + [byte]0))
 $msg = $null; try { [void](New-BrokerNodeProgramTree (New-NodeEntry) (Join-Path $scratch 'node-tree-tgz')) } catch { $msg = $_.Exception.Message }
 [IO.File]::WriteAllBytes($nodeTgz, $tgz)
-Write-Cell 'node-tarball-cambiado-antes' ($null -ne $msg -and $msg -like '*no cumple la integridad*') $(if ($msg) { $msg } else { 'pasa' })
+Write-Cell 'node-tarball-changed-before' ($null -ne $msg -and $msg -like '*does not meet the lock*') $(if ($msg) { $msg } else { 'passes' })
 $BrokerNodePrograms = $savedNode; $BrokerNodeProgramNames = $savedNodeNames
 
 # The clone a Python program names is a repository with its own config, and a config can name programs for git to run.
@@ -467,33 +467,33 @@ git -C $gitRepo config core.fsmonitor ((Join-Path $gitRoot 'fsmonitor.sh').Repla
 git -C $gitRepo config core.hooksPath $gitHooks.Replace('\', '/')
 git -C $gitRepo status --porcelain | Out-Null
 $fired = @(Get-ChildItem -LiteralPath $gitMarks -File | ForEach-Object Name | Sort-Object)
-if (($fired -join ',') -cne 'fsmonitor,post-index-change') { Write-Output "CONTROL: la config hostil del repo de prueba no corrio nada con git status ($($fired -join ', '))"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (($fired -join ',') -cne 'fsmonitor,post-index-change') { Write-Output "CONTROL: the hostile config of the test repo ran nothing under git status ($($fired -join ', '))"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 Get-ChildItem -LiteralPath $gitMarks -File | Remove-Item -Force
 $gitArgs = Get-BrokerCloneGitArgs $gitRepo
 git @gitArgs status --porcelain | Out-Null
 $fired = @(Get-ChildItem -LiteralPath $gitMarks -File | ForEach-Object Name)
-Write-Cell 'clone-git-sin-config-del-repo' ($fired.Count -eq 0) $(if ($fired.Count) { "corrio: $($fired -join ', ')" } else { 'ni fsmonitor ni hooks del repo corrieron' })
+Write-Cell 'clone-git-without-the-repo-config' ($fired.Count -eq 0) $(if ($fired.Count) { "ran: $($fired -join ', ')" } else { 'neither fsmonitor nor the repo hooks ran' })
 # And the generator calls git on the clone only through those arguments.
 $genText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'New-BrokerInstallSource.ps1'))
 $throughArgs = ([regex]::Matches($genText, 'git @gitArgs ')).Count
 $direct = ([regex]::Matches($genText, 'git -C \$(?!Repo\b)')).Count
-Write-Cell 'clone-git-por-sus-argumentos' ($throughArgs -eq 2 -and $direct -eq 0) "llamadas por Get-BrokerCloneGitArgs: $throughArgs, otras git -C: $direct"
+Write-Cell 'clone-git-through-its-arguments' ($throughArgs -eq 2 -and $direct -eq 0) "calls through Get-BrokerCloneGitArgs: $throughArgs, other git -C: $direct"
 
 # The rollback arm's probe: the clean source passes; its conf takes no key but its program and `-I`, and its tree is
 # exactly the library's fixed files at their digests, on disk and in the manifest.
 $pc = "backends\$BrokerProbeBackend.conf"; $pexe = "backends\$BrokerProbeBackend\python.exe"
 $pvenv = "backends\$BrokerProbeBackend\pyvenv.cfg\README.txt"
-Assert-Arm 'sonda-limpia'                  $null '' -WithProbe
-Assert-Arm 'sonda-con-secreto'             { param($f) $f[$pc] = $f[$pc] + "secret = GOOGLE_OAUTH_CLIENT_ID from EX_A_CLIENT_ID`n" } "la clave 'secret' no va en la sonda" -WithProbe
-Assert-Arm 'sonda-con-env'                 { param($f) $f[$pc] = $f[$pc] + "env = X=1`n" } "la clave 'env' no va en la sonda" -WithProbe
-Assert-Arm 'sonda-args-de-mas'             { param($f) $f[$pc] = $f[$pc] + "arg = -m`narg = http.server`n" } "se espera solo '-I'" -WithProbe
-Assert-Arm 'sonda-sin-menos-I'             { param($f) $f[$pc] = $f[$pc] -replace "arg = -I`n", '' } "se espera solo '-I'" -WithProbe
-Assert-Arm 'sonda-programa-ajeno'          { param($f) $f[$pc] = $f[$pc] -replace 'backends\\probe\\python\.exe', 'backends\example-gw-a\python.exe' } 'se espera C:\Program Files' -WithProbe
-Assert-Arm 'sonda-con-parametros'          { param($f) $f["backends\$BrokerProbeBackend.json"] = '{}' } 'la sonda no lleva archivo de parametros' -WithProbe
-Assert-Arm 'sonda-archivo-de-mas'          { param($f) $f["backends\$BrokerProbeBackend\server.py"] = "print(1)`n" } 'no es un archivo de la sonda' -WithProbe
-Assert-Arm 'sonda-sin-carpeta-pyvenv'      { param($f) $f[$pvenv] = $null } 'el manifiesto no lo fija' -WithProbe
-Assert-Arm 'sonda-programa-cambiado'       { param($f) $f[$pexe] = [byte[]](0x4D, 0x5A, 0x90, 0x00) } 'el pin es' -WithProbe
-Assert-Arm 'sonda-cambio-tras-manifiesto'  $null 'el pin es' { param($d) [IO.File]::AppendAllText((Join-Path $d $pexe), "x") } -WithProbe
+Assert-Arm 'probe-clean'                  $null '' -WithProbe
+Assert-Arm 'probe-with-secret'             { param($f) $f[$pc] = $f[$pc] + "secret = GOOGLE_OAUTH_CLIENT_ID from EX_A_CLIENT_ID`n" } "the key 'secret' does not belong in the probe" -WithProbe
+Assert-Arm 'probe-with-env'                 { param($f) $f[$pc] = $f[$pc] + "env = X=1`n" } "the key 'env' does not belong in the probe" -WithProbe
+Assert-Arm 'probe-args-extra'             { param($f) $f[$pc] = $f[$pc] + "arg = -m`narg = http.server`n" } "expected only '-I'" -WithProbe
+Assert-Arm 'probe-without-dash-I'             { param($f) $f[$pc] = $f[$pc] -replace "arg = -I`n", '' } "expected only '-I'" -WithProbe
+Assert-Arm 'probe-foreign-program'          { param($f) $f[$pc] = $f[$pc] -replace 'backends\\probe\\python\.exe', 'backends\example-gw-a\python.exe' } 'expected C:\Program Files' -WithProbe
+Assert-Arm 'probe-with-parameters'          { param($f) $f["backends\$BrokerProbeBackend.json"] = '{}' } 'the probe carries no parameter file' -WithProbe
+Assert-Arm 'probe-file-extra'          { param($f) $f["backends\$BrokerProbeBackend\server.py"] = "print(1)`n" } 'is not a file of the probe' -WithProbe
+Assert-Arm 'probe-without-pyvenv-folder'      { param($f) $f[$pvenv] = $null } 'the manifest does not pin it' -WithProbe
+Assert-Arm 'probe-program-changed'       { param($f) $f[$pexe] = [byte[]](0x4D, 0x5A, 0x90, 0x00) } 'the pin is' -WithProbe
+Assert-Arm 'probe-change-after-manifest'  $null 'the pin is' { param($d) [IO.File]::AppendAllText((Join-Path $d $pexe), "x") } -WithProbe
 
 # The ssh-agent backends: every value in a conf is a pin, so a conf that is not the generated one is refused, whatever
 # line moved; it takes no parameter file and no folder. The pin table itself is judged on mutated copies: a blob or
@@ -507,23 +507,23 @@ $sb = "backends\$($sshB.Backend).conf"
 $hostAEd25519 = $sshA.HostKeys[0].Blob
 $keyTwoFp = $sshA.Keys[1].Fingerprint
 $keyTwoFpOff = $keyTwoFp.Substring(0, $keyTwoFp.Length - 1) + $(if ($keyTwoFp.EndsWith('A')) { 'B' } else { 'A' })
-Assert-Arm 'ssh-a-limpia'                    $null '' -WithSshAgent
-Assert-Arm 'ssh-a-host-ajeno'                { param($f) $f[$sa] = $f[$sa].Replace($hostAEd25519, $foreignBlob) } 'difiere del generado' -WithSshAgent
-Assert-Arm 'ssh-a-host-de-mas'               { param($f) $f[$sa] = $f[$sa] + "host-key = $foreignBlob`n" } 'difiere del generado' -WithSshAgent
-Assert-Arm 'ssh-a-sin-host-rsa'              { param($f) $f[$sa] = ($f[$sa] -split "`n" | Where-Object { $_ -notlike 'host-key = AAAAB3NzaC1yc2E*' }) -join "`n" } 'difiere del generado' -WithSshAgent
-Assert-Arm 'ssh-a-clave-de-mas'              { param($f) $f[$sa] = $f[$sa] -replace '(?m)^max-sessions', "key = EX_SSH_A_THIRD_SEED $($sshA.Keys[0].Fingerprint) example-third`nmax-sessions" } 'difiere del generado' -WithSshAgent
-Assert-Arm 'ssh-a-huella-cambiada'           { param($f) $f[$sa] = $f[$sa].Replace($keyTwoFp, $keyTwoFpOff) } 'difiere del generado' -WithSshAgent
-Assert-Arm 'ssh-a-con-parametros'            { param($f) $f["backends\$($sshA.Backend).json"] = '{}' } 'un backend ssh-agent no lleva archivo de parametros' -WithSshAgent
-Assert-Arm 'ssh-a-con-carpeta'               { param($f) $f["backends\$($sshA.Backend)\python.exe"] = [byte[]](0x4D, 0x5A) } 'no lleva carpeta de programa' -WithSshAgent
-Assert-Arm 'ssh-a-cambio-tras-manifiesto'    $null 'no coincide con el manifiesto' { param($d) [IO.File]::AppendAllText((Join-Path $d $sa), "host-key = $foreignBlob`n") } -WithSshAgent
+Assert-Arm 'ssh-a-clean'                    $null '' -WithSshAgent
+Assert-Arm 'ssh-a-foreign-host'                { param($f) $f[$sa] = $f[$sa].Replace($hostAEd25519, $foreignBlob) } 'differs from the one generated' -WithSshAgent
+Assert-Arm 'ssh-a-host-extra'               { param($f) $f[$sa] = $f[$sa] + "host-key = $foreignBlob`n" } 'differs from the one generated' -WithSshAgent
+Assert-Arm 'ssh-a-without-rsa-host'              { param($f) $f[$sa] = ($f[$sa] -split "`n" | Where-Object { $_ -notlike 'host-key = AAAAB3NzaC1yc2E*' }) -join "`n" } 'differs from the one generated' -WithSshAgent
+Assert-Arm 'ssh-a-key-extra'              { param($f) $f[$sa] = $f[$sa] -replace '(?m)^max-sessions', "key = EX_SSH_A_THIRD_SEED $($sshA.Keys[0].Fingerprint) example-third`nmax-sessions" } 'differs from the one generated' -WithSshAgent
+Assert-Arm 'ssh-a-fingerprint-changed'           { param($f) $f[$sa] = $f[$sa].Replace($keyTwoFp, $keyTwoFpOff) } 'differs from the one generated' -WithSshAgent
+Assert-Arm 'ssh-a-with-parameters'            { param($f) $f["backends\$($sshA.Backend).json"] = '{}' } 'an ssh-agent backend carries no parameter file' -WithSshAgent
+Assert-Arm 'ssh-a-with-folder'               { param($f) $f["backends\$($sshA.Backend)\python.exe"] = [byte[]](0x4D, 0x5A) } 'carries no program folder' -WithSshAgent
+Assert-Arm 'ssh-a-change-after-manifest'    $null 'does not match the manifest' { param($d) [IO.File]::AppendAllText((Join-Path $d $sa), "host-key = $foreignBlob`n") } -WithSshAgent
 # The second backend is judged against ITS table, never against the first one's. The first conf under the second's
 # name, a host key of the first that would let the second's key sign for that host, an imported key beside the
 # generated one, and a parameter file are each refused.
-Assert-Arm 'ssh-b-con-conf-de-a'             { param($f) $f[$sb] = $f[$sa] } "${sb}: difiere del generado" -WithSshAgent
-Assert-Arm 'ssh-b-host-de-a'                 { param($f) $f[$sb] = $f[$sb] -replace '(?m)^max-sessions', "host-key = $hostAEd25519`nmax-sessions" } "${sb}: difiere del generado" -WithSshAgent
-Assert-Arm 'ssh-b-clave-importada'           { param($f) $f[$sb] = $f[$sb] -replace '(?m)^generated-key', "key = EX_SSH_B_X_SEED $($sshA.Keys[0].Fingerprint) x`ngenerated-key" } "${sb}: difiere del generado" -WithSshAgent
-Assert-Arm 'ssh-b-con-parametros'            { param($f) $f["backends\$($sshB.Backend).json"] = '{}' } 'un backend ssh-agent no lleva archivo de parametros' -WithSshAgent
-Assert-Arm 'ssh-b-solo'                      { param($f) $f[$sa] = $null } '' -WithSshAgent
+Assert-Arm 'ssh-b-with-conf-of-a'             { param($f) $f[$sb] = $f[$sa] } "${sb}: differs from the one generated" -WithSshAgent
+Assert-Arm 'ssh-b-host-of-a'                 { param($f) $f[$sb] = $f[$sb] -replace '(?m)^max-sessions', "host-key = $hostAEd25519`nmax-sessions" } "${sb}: differs from the one generated" -WithSshAgent
+Assert-Arm 'ssh-b-imported-key'           { param($f) $f[$sb] = $f[$sb] -replace '(?m)^generated-key', "key = EX_SSH_B_X_SEED $($sshA.Keys[0].Fingerprint) x`ngenerated-key" } "${sb}: differs from the one generated" -WithSshAgent
+Assert-Arm 'ssh-b-with-parameters'            { param($f) $f["backends\$($sshB.Backend).json"] = '{}' } 'an ssh-agent backend carries no parameter file' -WithSshAgent
+Assert-Arm 'ssh-b-alone'                      { param($f) $f[$sa] = $null } '' -WithSshAgent
 
 # The hand-out entries. The backend-secret rule first: a store under any backend's prefix, in any letter case, is refused, the
 # MCP secret, the imported seed and the generated seed alike. Each arm changes one field of a copy of a clean entry.
@@ -535,46 +535,46 @@ function Assert-HoPins([string]$Name, $Base, [scriptblock]$Mutate, [string]$Expe
   $bad = Get-BrokerHandoutPinRefusals $e; $joined = $bad -join ' | '
   $ok = if ($Expect -eq '') { $bad.Count -eq 0 } else { $bad.Count -gt 0 -and $joined -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'passes' })
 }
-Assert-HoPins 'ho-entrada-limpia'              $hoDb  $null ''
-Assert-HoPins 'ho-entrada-armada-limpia'       $hoTok $null ''
-Assert-HoPins 'ho-secreto-de-backend-mcp'      $hoDb  { param($e) $e.SecretStore = 'EX_A_CLIENT_SECRET' } "lleva el prefijo 'EX_A_'"
-Assert-HoPins 'ho-semilla-importada-minusculas' $hoDb { param($e) $e.SecretStore = 'ex_ssh_a_one_seed' } "lleva el prefijo 'EX_SSH_A_'"
-Assert-HoPins 'ho-semilla-generada'            $hoDb  { param($e) $e.SecretStore = 'EX_SSH_B_DEPLOY_SEED' } "lleva el prefijo 'EX_SSH_B_'"
-Assert-HoPins 'ho-store-mal-formado'           $hoDb  { param($e) $e.SecretStore = 'DB PASSWORD' } 'no es un nombre guardado'
-Assert-HoPins 'ho-env-del-broker'              $hoDb  { param($e) $e.Env = 'Path' } 'arma para cada programa'
-Assert-HoPins 'ho-env-mal-formado'             $hoDb  { param($e) $e.Env = 'PG-PASSWORD' } 'no es un nombre de variable'
-Assert-HoPins 'ho-techo-sobre-el-del-broker'   $hoTok { param($e) $e.ArmCeilingMinutes = 121 } 'no es un entero de 1 a 120'
-Assert-HoPins 'ho-techo-cero'                  $hoTok { param($e) $e.ArmCeilingMinutes = 0 } 'no es un entero de 1 a 120'
-Assert-HoPins 'ho-techo-como-texto'            $hoTok { param($e) $e.ArmCeilingMinutes = '15' } 'no es un entero de 1 a 120'
-Assert-HoPins 'ho-techo-en-el-limite'          $hoTok { param($e) $e.ArmCeilingMinutes = 120 } ''
-Assert-HoPins 'ho-campo-de-mas'                $hoDb  { param($e) $e['Extra'] = 1 } "el campo 'Extra' no va en un hand-out"
-Assert-HoPins 'ho-campo-faltante'              $hoDb  { param($e) $e.Remove('ArmCeilingMinutes') } 'le faltan los campos ArmCeilingMinutes'
-Assert-HoPins 'ho-nombre-de-otro-backend'      $hoDb  { param($e) $e.Backend = 'example-ssh-a' } 'ya es el nombre de otro backend'
-Assert-HoPins 'ho-nombre-mal-formado'          $hoDb  { param($e) $e.Backend = 'Example_DB' } 'no es un nombre de backend'
+Assert-HoPins 'ho-entry-clean'              $hoDb  $null ''
+Assert-HoPins 'ho-entry-armed-clean'       $hoTok $null ''
+Assert-HoPins 'ho-secret-of-mcp-backend'      $hoDb  { param($e) $e.SecretStore = 'EX_A_CLIENT_SECRET' } "carries the prefix 'EX_A_'"
+Assert-HoPins 'ho-imported-seed-lowercase' $hoDb { param($e) $e.SecretStore = 'ex_ssh_a_one_seed' } "carries the prefix 'EX_SSH_A_'"
+Assert-HoPins 'ho-generated-seed'            $hoDb  { param($e) $e.SecretStore = 'EX_SSH_B_DEPLOY_SEED' } "carries the prefix 'EX_SSH_B_'"
+Assert-HoPins 'ho-store-malformed'           $hoDb  { param($e) $e.SecretStore = 'DB PASSWORD' } 'is not a stored name'
+Assert-HoPins 'ho-env-of-the-broker'              $hoDb  { param($e) $e.Env = 'Path' } 'sets for every program'
+Assert-HoPins 'ho-env-malformed'             $hoDb  { param($e) $e.Env = 'PG-PASSWORD' } 'is not a variable name'
+Assert-HoPins 'ho-ceiling-above-the-broker'   $hoTok { param($e) $e.ArmCeilingMinutes = 121 } 'is not an integer from 1 to 120'
+Assert-HoPins 'ho-ceiling-zero'                  $hoTok { param($e) $e.ArmCeilingMinutes = 0 } 'is not an integer from 1 to 120'
+Assert-HoPins 'ho-ceiling-as-text'            $hoTok { param($e) $e.ArmCeilingMinutes = '15' } 'is not an integer from 1 to 120'
+Assert-HoPins 'ho-ceiling-at-the-limit'          $hoTok { param($e) $e.ArmCeilingMinutes = 120 } ''
+Assert-HoPins 'ho-field-extra'                $hoDb  { param($e) $e['Extra'] = 1 } "the field 'Extra' does not belong in a hand-out"
+Assert-HoPins 'ho-field-missing'              $hoDb  { param($e) $e.Remove('ArmCeilingMinutes') } 'is missing the fields ArmCeilingMinutes'
+Assert-HoPins 'ho-name-of-another-backend'      $hoDb  { param($e) $e.Backend = 'example-ssh-a' } 'is already the name of another backend'
+Assert-HoPins 'ho-name-malformed'          $hoDb  { param($e) $e.Backend = 'Example_DB' } 'is not a backend name'
 # One conf per stored value: a second entry naming the first one's store in another letter case refuses.
 $savedHo = $BrokerHandouts
 $BrokerHandouts = @($hoDb, [ordered]@{ Backend = 'example-db-two'; SecretStore = 'example_db_password'; Env = 'DB_PASS'; ArmCeilingMinutes = $null })
 $dupe = Get-BrokerHandoutPinRefusals $BrokerHandouts[1]
 $BrokerHandouts = $savedHo
-Write-Cell 'ho-store-de-dos-hand-outs' (($dupe -join ' | ') -like '*lo nombra mas de un hand-out*') $(if ($dupe.Count) { $dupe -join ' | ' } else { 'pasa' })
+Write-Cell 'ho-store-of-two-hand-outs' (($dupe -join ' | ') -like '*is named by more than one hand-out*') $(if ($dupe.Count) { $dupe -join ' | ' } else { 'passes' })
 # The generated confs: an unarmed one carries no arm line, an armed one carries both.
 $genDb = New-BrokerHandoutConf $hoDb; $genTok = New-BrokerHandoutConf $hoTok
-Write-Cell 'ho-conf-sin-armar' ($genDb -cnotmatch 'armed' -and $genDb -cmatch "(?m)^secret = EXAMPLE_DB_PASSWORD$" -and $genDb -cmatch "(?m)^env = PGPASSWORD$") ($genDb -replace "`n", ' / ')
-Write-Cell 'ho-conf-armada' ($genTok -cmatch "(?m)^armed = yes$" -and $genTok -cmatch "(?m)^arm-ceiling-minutes = 15$") ($genTok -replace "`n", ' / ')
+Write-Cell 'ho-conf-unarmed' ($genDb -cnotmatch 'armed' -and $genDb -cmatch "(?m)^secret = EXAMPLE_DB_PASSWORD$" -and $genDb -cmatch "(?m)^env = PGPASSWORD$") ($genDb -replace "`n", ' / ')
+Write-Cell 'ho-conf-armed' ($genTok -cmatch "(?m)^armed = yes$" -and $genTok -cmatch "(?m)^arm-ceiling-minutes = 15$") ($genTok -replace "`n", ' / ')
 # A source carrying the hand-outs: each conf judged by equality with its entry, with no parameter file and no folder.
 $hd = 'backends\example-db.conf'; $ht = 'backends\example-token.conf'
 $addHo = { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb; $f[$ht] = New-BrokerHandoutConf $hoTok }
-Assert-Arm 'ho-fuente-limpia'                  $addHo ''
-Assert-Arm 'ho-fuente-un-solo-hand-out'        { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb } ''
-Assert-Arm 'ho-conf-con-otra-variable'         { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'env = PGPASSWORD', 'env = POSTGRES_PASSWORD' } "${hd}: difiere del generado"
-Assert-Arm 'ho-conf-con-secreto-de-backend'    { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'secret = EXAMPLE_DB_PASSWORD', 'secret = EX_A_CLIENT_SECRET' } "${hd}: difiere del generado"
-Assert-Arm 'ho-conf-armada-sin-ventana'        { param($f) & $addHo $f; $f[$ht] = ($f[$ht] -split "`n" | Where-Object { $_ -notlike 'arm*' }) -join "`n" } "${ht}: difiere del generado"
-Assert-Arm 'ho-conf-fuera-del-perfil'          { param($f) & $addHo $f; $f['backends\example-other.conf'] = "kind = handout`nsecret = EXAMPLE_OTHER`nenv = OTHER`n" } 'example-other.conf: ese backend no esta'
-Assert-Arm 'ho-con-parametros'                 { param($f) & $addHo $f; $f['backends\example-db.json'] = '{}' } 'un hand-out no lleva archivo de parametros'
-Assert-Arm 'ho-con-carpeta'                    { param($f) & $addHo $f; $f['backends\example-db\x.exe'] = [byte[]](0x4D, 0x5A) } 'un hand-out no lleva carpeta de programa'
-Assert-Arm 'ho-con-cliente-en-la-raiz'         { param($f) & $addHo $f; $f['handout.exe'] = [byte[]](0x4D, 0x5A) } ''
+Assert-Arm 'ho-source-clean'                  $addHo ''
+Assert-Arm 'ho-source-one-hand-out'        { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb } ''
+Assert-Arm 'ho-conf-with-another-variable'         { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'env = PGPASSWORD', 'env = POSTGRES_PASSWORD' } "${hd}: differs from the generated one"
+Assert-Arm 'ho-conf-with-backend-secret'    { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'secret = EXAMPLE_DB_PASSWORD', 'secret = EX_A_CLIENT_SECRET' } "${hd}: differs from the generated one"
+Assert-Arm 'ho-conf-armed-without-window'        { param($f) & $addHo $f; $f[$ht] = ($f[$ht] -split "`n" | Where-Object { $_ -notlike 'arm*' }) -join "`n" } "${ht}: differs from the generated one"
+Assert-Arm 'ho-conf-outside-the-profile'          { param($f) & $addHo $f; $f['backends\example-other.conf'] = "kind = handout`nsecret = EXAMPLE_OTHER`nenv = OTHER`n" } 'example-other.conf: that backend is not'
+Assert-Arm 'ho-with-parameters'                 { param($f) & $addHo $f; $f['backends\example-db.json'] = '{}' } 'a hand-out carries no parameter file'
+Assert-Arm 'ho-with-folder'                    { param($f) & $addHo $f; $f['backends\example-db\x.exe'] = [byte[]](0x4D, 0x5A) } 'a hand-out carries no program folder'
+Assert-Arm 'ho-with-client-at-the-root'         { param($f) & $addHo $f; $f['handout.exe'] = [byte[]](0x4D, 0x5A) } ''
 
 # A source COPIED from the install: a listed copy is judged by byte equality with the installed tree
 # and only then left out of the library's content judgement. The installed tree here is a scratch folder (roots
@@ -583,7 +583,7 @@ Assert-Arm 'ho-con-cliente-en-la-raiz'         { param($f) & $addHo $f; $f['hand
 # of what is installed is exempt. Each arm states every refusal it expects (all must appear).
 $BrokerPythonPrograms = @(New-PyEntry); $BrokerPythonProgramNames = @('example-py')
 $tg = $pyC; $tgL = $pyM
-$copyRoots = [pscustomobject]@{ Install = (Join-Path $scratch 'instalado'); State = $roots.State }
+$copyRoots = [pscustomobject]@{ Install = (Join-Path $scratch 'installed'); State = $roots.State }
 $servingTg = { param($r) ((New-BrokerPythonProgramConf $BrokerPythonPrograms[0] $r) -split "`n" | Where-Object { $_ -notlike 'armed-env*' }) -join "`n" }
 function Set-Installed([hashtable]$Files) {
   if (Test-Path -LiteralPath $copyRoots.Install) { Remove-Item -LiteralPath $copyRoots.Install -Recurse -Force }
@@ -600,24 +600,24 @@ function Assert-Copy([string]$Name, [scriptblock]$Mutate, [hashtable]$Installed,
   $joined = $r.Refusals -join ' | '
   $ok = if (-not $Expect) { $r.Refusals.Count -eq 0 } else { @($Expect | Where-Object { $joined -notlike "*$_*" }).Count -eq 0 }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'passes' })
 }
 $serving = & $servingTg $copyRoots
 $asServed = { param($f) $f[$tg] = $serving }
-if ($serving -like '*armed-env*' -or $serving -notlike '*max-sessions = 1*') { Write-Output 'CONTROL: el conf que sirve no se armo como se espera'; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if ($serving -like '*armed-env*' -or $serving -notlike '*max-sessions = 1*') { Write-Output 'CONTROL: the serving conf was not built as expected'; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 # 1: equal passes (the control), one byte off is refused AND stays judged by the library.
-Assert-Copy 'copia-igual-pasa'               $asServed @{ $tg = $serving } @($tg) @()
-Assert-Copy 'copia-difiere-un-byte'          $asServed @{ $tg = $serving + ' ' } @($tg) @('figura como copiado pero difiere', 'difiere del generado')
+Assert-Copy 'copy-equal-passes'               $asServed @{ $tg = $serving } @($tg) @()
+Assert-Copy 'copy-differs-one-byte'          $asServed @{ $tg = $serving + ' ' } @($tg) @('listed as copied but it differs', 'differs from the generated one')
 # 2: a listed copy with nothing installed to compare is refused, never passed for lack of a counterpart.
-Assert-Copy 'copia-sin-contraparte'          $asServed @{ $gwB = 'x' } @($tg) @('no hay', 'con que compararlo', 'difiere del generado')
-Assert-Copy 'copia-fuera-del-manifiesto'     $asServed @{ $tg = $serving } @($tg, 'backends\otro.conf') @('backends\otro.conf: figura como copiado pero el manifiesto no lo fija')
-Assert-Copy 'copia-ruta-de-programa'         $asServed @{ $tg = $serving } @($tg, $tgL) @('no es un archivo de primer nivel de backends')
+Assert-Copy 'copy-without-counterpart'          $asServed @{ $gwB = 'x' } @($tg) @('there is no', 'to compare it with', 'differs from the generated one')
+Assert-Copy 'copy-outside-the-manifest'     $asServed @{ $tg = $serving } @($tg, 'backends\other.conf') @('backends\other.conf: listed as copied but the manifest does not pin it')
+Assert-Copy 'copy-program-path'         $asServed @{ $tg = $serving } @($tg, $tgL) @('it is not a top-level file of backends')
 # 3: no list (and an empty one) falls to the strict path.
-Assert-Copy 'copia-sin-lista'                $asServed @{ $tg = $serving } $null @('difiere del generado')
-Assert-Copy 'copia-lista-vacia'              $asServed @{ $tg = $serving } @() @('difiere del generado')
+Assert-Copy 'copy-without-list'                $asServed @{ $tg = $serving } $null @('differs from the generated one')
+Assert-Copy 'copy-list-empty'              $asServed @{ $tg = $serving } @() @('differs from the generated one')
 # 4: a GENERATED conf without armed-env is still refused while another file is a valid copy: the exemption attaches to
 # the copy, never to the name.
-Assert-Copy 'generado-sin-armed-env'         $asServed @{ $gwB = (New-BrokerBackendConf 'example-gw-b' $copyRoots) } @($gwB) @('difiere del generado')
+Assert-Copy 'generated-without-armed-env'         $asServed @{ $gwB = (New-BrokerBackendConf 'example-gw-b' $copyRoots) } @($gwB) @('differs from the generated one')
 
 # A chain link (-FromSource): the copy is judged against the signed previous source's pins, never against the install
 # and never against the previous folder, which an agent can change after it was signed.
@@ -629,16 +629,16 @@ function Assert-ChainCopy([string]$Name, [hashtable]$Pins, [string[]]$Expect) {
   $joined = $r.Refusals -join ' | '
   $ok = if (-not $Expect) { $r.Refusals.Count -eq 0 } else { @($Expect | Where-Object { $joined -notlike "*$_*" }).Count -eq 0 }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($joined) { $joined } else { 'passes' })
 }
 # The control: a copy at its pin passes with nothing installed to compare it with.
-Assert-ChainCopy 'cadena-copia-en-su-pin-pasa'    @{ $tg = $servingSha } @()
-Assert-ChainCopy 'cadena-copia-fuera-de-su-pin'   @{ $tg = ('0' * 64) } @('difiere de la base firmada', 'difiere del generado')
-Assert-ChainCopy 'cadena-base-no-la-fija'         @{ 'backends\otro.conf' = $servingSha } @('la base firmada no lo fija', 'difiere del generado')
+Assert-ChainCopy 'chain-copy-at-its-pin-passes'    @{ $tg = $servingSha } @()
+Assert-ChainCopy 'chain-copy-off-its-pin'   @{ $tg = ('0' * 64) } @('differs from the signed base', 'differs from the generated one')
+Assert-ChainCopy 'chain-base-does-not-pin-it'         @{ 'backends\other.conf' = $servingSha } @('the signed base does not pin it', 'differs from the generated one')
 
 # The base itself: its SHA256SUMS must hash to the signed digest, and the copy must hold exactly its pinned files.
-$baseDir = Join-Path $scratch 'base-de-cadena'
-$baseFiles = [ordered]@{ 'backends\uno.conf' = "program = x`n"; 'backends\uno\app.txt' = 'app'; 'relay.exe' = 'r' }
+$baseDir = Join-Path $scratch 'chain-base'
+$baseFiles = [ordered]@{ 'backends\one.conf' = "program = x`n"; 'backends\one\app.txt' = 'app'; 'relay.exe' = 'r' }
 foreach ($k in $baseFiles.Keys) {
   $p = Join-Path $baseDir $k
   [void][IO.Directory]::CreateDirectory((Split-Path -Parent $p))
@@ -653,39 +653,39 @@ function Write-ChainCell([string]$Name, [bool]$Ok, [string]$Text) {
   '{0,-4} {1,-44} {2}' -f ($(if ($Ok) { 'ok' } else { 'FAIL' })), $Name, $Text
 }
 $basePins = Read-BrokerSourceBasePins $baseDir $baseSha
-Write-ChainCell 'cadena-base-firmada-se-lee' ($basePins.Count -eq 2 -and -not $basePins.ContainsKey('relay.exe')) "$($basePins.Count) pines de backends\"
+Write-ChainCell 'chain-signed-base-is-read' ($basePins.Count -eq 2 -and -not $basePins.ContainsKey('relay.exe')) "$($basePins.Count) pins of backends\"
 $err = try { [void](Read-BrokerSourceBasePins $baseDir ('0' * 64)); '' } catch { "$_" }
-Write-ChainCell 'cadena-base-otra-huella-se-rechaza' ($err -like '*no es la firmada*') $err
+Write-ChainCell 'chain-base-other-digest-is-refused' ($err -like '*is not the signed one*') $err
 # The copy, judged as the generator judges it: equal, one byte changed, a file more, a file less, a link.
-$copyDir = Join-Path $scratch 'copia-de-cadena'
+$copyDir = Join-Path $scratch 'chain-copy'
 function Reset-ChainCopy {
   if (Test-Path -LiteralPath $copyDir) { Remove-Item -LiteralPath $copyDir -Recurse -Force }
   Copy-Item -LiteralPath (Join-Path $baseDir 'backends') -Destination (Join-Path $copyDir 'backends') -Recurse
 }
 Reset-ChainCopy
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'cadena-copia-igual-pasa' ($x.Count -eq 0) ($x -join ' | ')
-[IO.File]::WriteAllText((Join-Path $copyDir 'backends\uno.conf'), "program = y`n", $utf8)
+Write-ChainCell 'chain-copy-equal-passes' ($x.Count -eq 0) ($x -join ' | ')
+[IO.File]::WriteAllText((Join-Path $copyDir 'backends\one.conf'), "program = y`n", $utf8)
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'cadena-un-byte-cambiado-se-rechaza' (($x -join ' | ') -like '*uno.conf: tiene*la base firmada lo fija*') ($x -join ' | ')
+Write-ChainCell 'chain-one-byte-changed-is-refused' (($x -join ' | ') -like '*one.conf: has*the signed base pins it*') ($x -join ' | ')
 Reset-ChainCopy
-[IO.File]::WriteAllText((Join-Path $copyDir 'backends\dos.conf'), "program = x`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $copyDir 'backends\two.conf'), "program = x`n", $utf8)
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'cadena-archivo-de-mas-se-rechaza' (($x -join ' | ') -like '*dos.conf: la base firmada no lo fija*') ($x -join ' | ')
+Write-ChainCell 'chain-file-extra-is-refused' (($x -join ' | ') -like '*two.conf: the signed base does not pin it*') ($x -join ' | ')
 Reset-ChainCopy
-Remove-Item -LiteralPath (Join-Path $copyDir 'backends\uno\app.txt')
+Remove-Item -LiteralPath (Join-Path $copyDir 'backends\one\app.txt')
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'cadena-archivo-de-menos-se-rechaza' (($x -join ' | ') -like '*app.txt: la base firmada lo fija y la copia no lo tiene*') ($x -join ' | ')
+Write-ChainCell 'chain-file-missing-is-refused' (($x -join ' | ') -like '*app.txt: the signed base pins it and the copy does not have it*') ($x -join ' | ')
 Reset-ChainCopy
-[void][IO.Directory]::CreateDirectory((Join-Path $scratch 'fuera'))
-New-Item -ItemType Junction -Path (Join-Path $copyDir 'backends\enlace') -Target (Join-Path $scratch 'fuera') | Out-Null
+[void][IO.Directory]::CreateDirectory((Join-Path $scratch 'outside'))
+New-Item -ItemType Junction -Path (Join-Path $copyDir 'backends\link') -Target (Join-Path $scratch 'outside') | Out-Null
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'cadena-enlace-se-rechaza' (($x -join ' | ') -like '*enlace: es un enlace*') ($x -join ' | ')
-Remove-Item -LiteralPath (Join-Path $copyDir 'backends\enlace') -Force
+Write-ChainCell 'chain-link-is-refused' (($x -join ' | ') -like '*link: is a link*') ($x -join ' | ')
+Remove-Item -LiteralPath (Join-Path $copyDir 'backends\link') -Force
 
 # The chain check (Test-BrokerSourceChain): a scratch install and two links, judged on their manifests. The control fits;
 # each negative changes one thing and must be reported, so the check is shown to see a difference.
-$chainRoot = Join-Path $scratch 'cadena'
+$chainRoot = Join-Path $scratch 'chain'
 function New-ChainTree([string]$Dir, [Collections.IDictionary]$Files, [switch]$WithManifest) {
   if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
   foreach ($k in $Files.Keys) {
@@ -701,43 +701,43 @@ function New-ChainTree([string]$Dir, [Collections.IDictionary]$Files, [switch]$W
 $instFiles = [ordered]@{ 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x' }
 $l1Files = [ordered]@{ 'relay.exe' = 'r'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\b\y.txt' = 'y' }
 $l2Files = [ordered]@{ 'relay.exe' = 'r'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\b\y.txt' = 'y'; 'backends\c.conf' = "program = c`n" }
-$inst = Join-Path $chainRoot 'instalado'
+$inst = Join-Path $chainRoot 'installed'
 New-ChainTree $inst $instFiles
-$l1 = Join-Path $chainRoot 'eslabon-1'; $l1Sha = New-ChainTree $l1 $l1Files -WithManifest
-$l2 = Join-Path $chainRoot 'eslabon-2'; $l2Sha = New-ChainTree $l2 $l2Files -WithManifest
+$l1 = Join-Path $chainRoot 'link-1'; $l1Sha = New-ChainTree $l1 $l1Files -WithManifest
+$l2 = Join-Path $chainRoot 'link-2'; $l2Sha = New-ChainTree $l2 $l2Files -WithManifest
 $goodChain = @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'b' }, [pscustomobject]@{ Source = $l2; Sha256 = $l2Sha; Backend = 'c' })
 function Assert-Chain([string]$Name, [object[]]$Links, [string]$Expect) {
   $r = Test-BrokerSourceChain $inst $Links
   $joined = $r.Refusals -join ' | '
   $ok = if (-not $Expect) { $r.Refusals.Count -eq 0 } else { $joined -like "*$Expect*" }
-  Write-ChainCell $Name $ok $(if ($joined) { $joined } else { "encaja; huella del instalado $($r.InstallDigest)" })
+  Write-ChainCell $Name $ok $(if ($joined) { $joined } else { "fits, installed tree digest $($r.InstallDigest)" })
 }
-Assert-Chain 'cadena-encaja'                    $goodChain ''
+Assert-Chain 'chain-fits'                    $goodChain ''
 # The check must be shown to see a difference on the install side: one byte changed, one file missing.
 [IO.File]::WriteAllText((Join-Path $inst 'backends\a\x.txt'), 'X', $utf8)
-Assert-Chain 'cadena-instalado-un-byte-distinto' $goodChain 'eslabon 1: backends\a\x.txt: difiere, en los demas backends del eslabon 1 es'
+Assert-Chain 'chain-installed-one-byte-different' $goodChain 'link 1: backends\a\x.txt: differs, in the other backends of link 1 it is'
 New-ChainTree $inst $instFiles
 Remove-Item -LiteralPath (Join-Path $inst 'backends\a\x.txt')
-Assert-Chain 'cadena-instalado-sin-un-archivo'   $goodChain 'eslabon 1: backends\a\x.txt: esta en los demas backends del eslabon 1 y no en el arbol instalado'
+Assert-Chain 'chain-installed-without-a-file'   $goodChain 'link 1: backends\a\x.txt: is in the other backends of link 1 and not in the installed tree'
 New-ChainTree $inst $instFiles
 # The links themselves: a wrong digest, a link built on the wrong tree, a declared backend the link does not carry.
-Assert-Chain 'cadena-huella-equivocada'          @([pscustomobject]@{ Source = $l1; Sha256 = ('0' * 64); Backend = 'b' }) 'la base no es la firmada'
-$l2bad = Join-Path $chainRoot 'eslabon-2-mal'
+Assert-Chain 'chain-wrong-digest'          @([pscustomobject]@{ Source = $l1; Sha256 = ('0' * 64); Backend = 'b' }) 'the base is not the signed one'
+$l2bad = Join-Path $chainRoot 'link-2-bad'
 $l2badFiles = [ordered]@{ 'relay.exe' = 'r'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\c.conf' = "program = c`n" }
 $l2badSha = New-ChainTree $l2bad $l2badFiles -WithManifest
-Assert-Chain 'cadena-eslabon-sobre-otro-arbol'   @($goodChain[0], [pscustomobject]@{ Source = $l2bad; Sha256 = $l2badSha; Backend = 'c' }) 'eslabon 2: backends\b\y.txt: esta en el eslabon 1 entero y no en los demas backends del eslabon 2'
-Assert-Chain 'cadena-backend-declarado-ausente'  @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'z' }) 'no fija backends\z.conf'
+Assert-Chain 'chain-link-over-another-tree'   @($goodChain[0], [pscustomobject]@{ Source = $l2bad; Sha256 = $l2badSha; Backend = 'c' }) 'link 2: backends\b\y.txt: is in the whole link 1 and not in the other backends of link 2'
+Assert-Chain 'chain-declared-backend-absent'  @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'z' }) 'does not pin backends\z.conf'
 # The declaration decides the trio: declaring `a` for link 1 leaves b's files among the others, which the install lacks.
-Assert-Chain 'cadena-trio-por-declaracion'       @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'a' }) 'backends\b.conf: esta en los demas backends del eslabon 1 y no en el arbol instalado'
+Assert-Chain 'chain-trio-by-declaration'       @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'a' }) 'backends\b.conf: is in the other backends of link 1 and not in the installed tree'
 # The entry script over a chain file: the control exits 0, a changed install exits 1.
-$chainFile = Join-Path $chainRoot 'cadena.txt'
+$chainFile = Join-Path $chainRoot 'chain.txt'
 [IO.File]::WriteAllText($chainFile, "# prueba`n$l1Sha  b  $l1`n$l2Sha  c  $l2`n", $utf8)
 $entryChain = Join-Path $PSScriptRoot 'Test-BrokerSourceChain.ps1'
 $o = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $entryChain -ProfilePath $BrokerProfilePath -ChainFile $chainFile -InstallRoot $inst 2>&1 | ForEach-Object { "$_" }
-Write-ChainCell 'cadena-script-encaja-sale-0' ($LASTEXITCODE -eq 0 -and ($o -join ' ') -like '*ENCAJA*') ($o | Select-Object -Last 1)
+Write-ChainCell 'chain-script-fits-exits-0' ($LASTEXITCODE -eq 0 -and ($o -join ' ') -like '*FITS*') ($o | Select-Object -Last 1)
 [IO.File]::WriteAllText((Join-Path $inst 'backends\a.conf'), "program = A`n", $utf8)
 $o = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $entryChain -ProfilePath $BrokerProfilePath -ChainFile $chainFile -InstallRoot $inst 2>&1 | ForEach-Object { "$_" }
-Write-ChainCell 'cadena-script-no-encaja-sale-1' ($LASTEXITCODE -eq 1 -and ($o -join ' ') -like '*NO ENCAJA*') (($o | Where-Object { $_ -like '*eslabon 1*' }) -join ' | ')
+Write-ChainCell 'chain-script-does-not-fit-exits-1' ($LASTEXITCODE -eq 1 -and ($o -join ' ') -like '*DOES NOT FIT*') (($o | Where-Object { $_ -like '*link 1*' }) -join ' | ')
 $BrokerPythonPrograms = $savedPy; $BrokerPythonProgramNames = $savedPyNames
 
 function Assert-Pins([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
@@ -747,32 +747,32 @@ function Assert-Pins([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   $got = (Get-BrokerSshAgentPinRefusals $p) -join ' | '
   $ok = if ($Expect -eq '') { $got -eq '' } else { $got -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'passes' })
 }
-Assert-Pins 'pines-a-limpios'                 $null ''
-Assert-Pins 'pines-blob-sin-su-huella'        { param($p) $p.HostKeys[0].Blob = $foreignBlob } 'la documentada es'
-Assert-Pins 'pines-huella-sin-su-blob'        { param($p) $p.HostKeys[2].Fingerprint = $sshB.HostKeys[2].Fingerprint } 'la documentada es'
-Assert-Pins 'pines-tipo-cambiado'             { param($p) $p.HostKeys[1].Type = 'ssh-ed25519' } "el blob es de tipo 'ecdsa-sha2-nistp256'"
-Assert-Pins 'pines-nombre-sin-prefijo'        { param($p) $p.Keys[0].Store = 'EX_B_ONE_SEED' } 'no lleva el prefijo EX_SSH_A_'
-Assert-Pins 'pines-huella-mal-formada'        { param($p) $p.Keys[1].Fingerprint = 'MD5:ab:cd' } 'no es una huella SHA256'
-Assert-Pins 'pines-nombre-repetido'           { param($p) $p.Keys[1].Store = $p.Keys[0].Store } 'aparece dos veces'
-Assert-Pins 'pines-sin-campo'                 { param($p) $p.Remove('GeneratedKeys') } 'le faltan los campos GeneratedKeys'
-Assert-Pins 'pines-sin-claves'                { param($p) $p.Keys = @() } 'ninguna clave, ni importada ni generada'
-Assert-Pins 'pines-sin-host'                  { param($p) $p.HostKeys = @() } 'ninguna clave de host'
-Assert-Pins 'pines-nota-en-dos-lineas'        { param($p) $p.KeysNote = "una`nnota" } 'tiene un salto de linea'
+Assert-Pins 'pins-a-clean'                 $null ''
+Assert-Pins 'pins-blob-without-its-fingerprint'        { param($p) $p.HostKeys[0].Blob = $foreignBlob } 'the documented one is'
+Assert-Pins 'pins-fingerprint-without-its-blob'        { param($p) $p.HostKeys[2].Fingerprint = $sshB.HostKeys[2].Fingerprint } 'the documented one is'
+Assert-Pins 'pins-type-changed'             { param($p) $p.HostKeys[1].Type = 'ssh-ed25519' } "the blob is of type 'ecdsa-sha2-nistp256'"
+Assert-Pins 'pins-name-without-prefix'        { param($p) $p.Keys[0].Store = 'EX_B_ONE_SEED' } 'does not carry the prefix EX_SSH_A_'
+Assert-Pins 'pins-fingerprint-malformed'        { param($p) $p.Keys[1].Fingerprint = 'MD5:ab:cd' } 'is not a SHA256 fingerprint'
+Assert-Pins 'pins-name-repeated'           { param($p) $p.Keys[1].Store = $p.Keys[0].Store } 'appears twice'
+Assert-Pins 'pins-without-field'                 { param($p) $p.Remove('GeneratedKeys') } 'is missing the fields GeneratedKeys'
+Assert-Pins 'pins-without-keys'                { param($p) $p.Keys = @() } 'no key, neither imported nor generated'
+Assert-Pins 'pins-without-host'                  { param($p) $p.HostKeys = @() } 'no host key'
+Assert-Pins 'pins-note-on-two-lines'        { param($p) $p.KeysNote = "a`nnote" } 'has a line break'
 # Against the profile's other tables: a prefix that covers the second table's, so one stored name could belong to both
 # backends.
-Assert-Pins 'pines-prefijo-pisado'            { param($p) $p.StorePrefix = 'EX_SSH_'; foreach ($k in $p.Keys) { $k.Store = $k.Store -replace '^EX_SSH_A_', 'EX_SSH_' } } "se pisa con el de example-ssh-b"
-Assert-Pins 'pines-prefijo-igual'             { param($p) $p.StorePrefix = 'EX_SSH_B_'; foreach ($k in $p.Keys) { $k.Store = $k.Store -replace '^EX_SSH_A_', 'EX_SSH_B_' } } "se pisa con el de example-ssh-b"
+Assert-Pins 'pins-prefix-overlapped'            { param($p) $p.StorePrefix = 'EX_SSH_'; foreach ($k in $p.Keys) { $k.Store = $k.Store -replace '^EX_SSH_A_', 'EX_SSH_' } } "overlaps the one of example-ssh-b"
+Assert-Pins 'pins-prefix-equal'             { param($p) $p.StorePrefix = 'EX_SSH_B_'; foreach ($k in $p.Keys) { $k.Store = $k.Store -replace '^EX_SSH_A_', 'EX_SSH_B_' } } "overlaps the one of example-ssh-b"
 # A profile with two tables of one name: the backend's conf could be judged against either.
 $n++
 $saved = $BrokerSshAgents
 $BrokerSshAgents = @($sshA, $sshA)
 $dup = (Get-BrokerSshAgentPinRefusals $sshA) -join ' | '
 $BrokerSshAgents = $saved
-$dupOk = $dup -like "*mas de una tabla ssh-agent llamada 'example-ssh-a'*"
+$dupOk = $dup -like "*more than one ssh-agent table named 'example-ssh-a'*"
 if (-not $dupOk) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($dupOk) { 'ok' } else { 'FAIL' })), 'pines-backend-repetido', $(if ($dup) { $dup } else { 'pasa' })
+'{0,-4} {1,-44} {2}' -f ($(if ($dupOk) { 'ok' } else { 'FAIL' })), 'pins-backend-repeated', $(if ($dup) { $dup } else { 'passes' })
 # The second table: clean, and a host key whose documented fingerprint is another host's.
 function Assert-PinsB([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   $script:n++
@@ -781,19 +781,19 @@ function Assert-PinsB([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   $got = (Get-BrokerSshAgentPinRefusals $p) -join ' | '
   $ok = if ($Expect -eq '') { $got -eq '' } else { $got -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'passes' })
 }
-Assert-PinsB 'pines-b-limpios'                 $null ''
-Assert-PinsB 'pines-b-huella-de-a'             { param($p) $p.HostKeys[0].Fingerprint = $sshA.HostKeys[0].Fingerprint } 'la documentada es'
-Assert-PinsB 'pines-b-blob-de-a'               { param($p) $p.HostKeys[0].Blob = $hostAEd25519 } 'la documentada es'
-Assert-PinsB 'pines-b-nombre-de-a'             { param($p) $p.GeneratedKeys[0].Store = 'EX_SSH_A_DEPLOY_SEED' } 'no lleva el prefijo EX_SSH_B_'
+Assert-PinsB 'pins-b-clean'                 $null ''
+Assert-PinsB 'pins-b-fingerprint-of-a'             { param($p) $p.HostKeys[0].Fingerprint = $sshA.HostKeys[0].Fingerprint } 'the documented one is'
+Assert-PinsB 'pins-b-blob-of-a'               { param($p) $p.HostKeys[0].Blob = $hostAEd25519 } 'the documented one is'
+Assert-PinsB 'pins-b-name-of-a'             { param($p) $p.GeneratedKeys[0].Store = 'EX_SSH_A_DEPLOY_SEED' } 'does not carry the prefix EX_SSH_B_'
 # The generated conf of the second table carries one generated-key line and no imported key.
 $n++
 $glConf = New-BrokerSshAgentConf $sshB
 $glOk = $glConf.Contains("`ngenerated-key = EX_SSH_B_DEPLOY_SEED example-deploy`n") -and -not ($glConf -cmatch '(?m)^key = ') -and
   @([regex]::Matches($glConf, '(?m)^host-key = ')).Count -eq 3 -and $glConf.StartsWith('# example-ssh-b - generated')
 if (-not $glOk) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($glOk) { 'ok' } else { 'FAIL' })), 'conf-b-generada', $(if ($glOk) { 'una linea generated-key, ninguna key, tres host-key' } else { $glConf })
+'{0,-4} {1,-44} {2}' -f ($(if ($glOk) { 'ok' } else { 'FAIL' })), 'conf-b-generated', $(if ($glOk) { 'one generated-key line, no key, three host-key' } else { $glConf })
 
 # A table outside the profile, of the plug-and-play shape: three host keys and one key the service generates. It has
 # no imported key, so no seed is ever handed in.
@@ -814,31 +814,31 @@ function Assert-GeneratedPins([string]$Name, [scriptblock]$Mutate, [string]$Expe
   $got = (Get-BrokerSshAgentPinRefusals $p) -join ' | '
   $ok = if ($Expect -eq '') { $got -eq '' } else { $got -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'passes' })
 }
-Assert-GeneratedPins 'pines-generada-limpios' $null ''
-Assert-GeneratedPins 'pines-generada-sin-prefijo'         { param($p) $p.GeneratedKeys[0].Store = 'EX_SSH_A_DEV_SEED' } 'no lleva el prefijo EXAMPLE_SSH_'
-Assert-GeneratedPins 'pines-generada-repite-importada'    { param($p) $p.Keys = @(@{ Store = 'example_ssh_dev_seed'; Fingerprint = $hostG[0].Fingerprint; Comment = 'x' }) } 'aparece dos veces'
-Assert-GeneratedPins 'pines-generada-comentario-espacio'  { param($p) $p.GeneratedKeys[0].Comment = 'example dev' } 'no es ASCII imprimible sin espacios'
-Assert-GeneratedPins 'pines-nombre-con-guion'             { param($p) $p.GeneratedKeys[0].Store = 'EXAMPLE_SSH_dev-seed' } 'no es un nombre guardado que el broker acepte'
-Assert-GeneratedPins 'pines-nombre-con-salto-final'       { param($p) $p.GeneratedKeys[0].Store = "EXAMPLE_SSH_DEV_SEED`n" } 'no es un nombre guardado que el broker acepte'
-Assert-GeneratedPins 'pines-backend-ajeno'                { param($p) $p.Backend = $BrokerProbeBackend } 'ya es el nombre de otro backend'
+Assert-GeneratedPins 'pins-generated-clean' $null ''
+Assert-GeneratedPins 'pins-generated-without-prefix'         { param($p) $p.GeneratedKeys[0].Store = 'EX_SSH_A_DEV_SEED' } 'does not carry the prefix EXAMPLE_SSH_'
+Assert-GeneratedPins 'pins-generated-repeats-imported'    { param($p) $p.Keys = @(@{ Store = 'example_ssh_dev_seed'; Fingerprint = $hostG[0].Fingerprint; Comment = 'x' }) } 'appears twice'
+Assert-GeneratedPins 'pins-generated-comment-space'  { param($p) $p.GeneratedKeys[0].Comment = 'example dev' } 'is not printable ASCII without spaces'
+Assert-GeneratedPins 'pins-name-with-hyphen'             { param($p) $p.GeneratedKeys[0].Store = 'EXAMPLE_SSH_dev-seed' } 'is not a stored name the broker accepts'
+Assert-GeneratedPins 'pins-name-with-final-line-break'       { param($p) $p.GeneratedKeys[0].Store = "EXAMPLE_SSH_DEV_SEED`n" } 'is not a stored name the broker accepts'
+Assert-GeneratedPins 'pins-backend-foreign'                { param($p) $p.Backend = $BrokerProbeBackend } 'is already the name of another backend'
 # A program backend's name is taken too: the neutral Python and Node entries stand in for the profile's lists.
 $BrokerPythonPrograms = @(New-PyEntry); $BrokerPythonProgramNames = @('example-py')
 $BrokerNodePrograms = @(New-NodeEntry); $BrokerNodeProgramNames = @('example-node')
-Assert-GeneratedPins 'pines-backend-de-programa-python'   { param($p) $p.Backend = 'example-py' } 'ya es el nombre de otro backend'
-Assert-GeneratedPins 'pines-backend-de-programa-node'     { param($p) $p.Backend = 'example-node' } 'ya es el nombre de otro backend'
+Assert-GeneratedPins 'pins-backend-of-python-program'   { param($p) $p.Backend = 'example-py' } 'is already the name of another backend'
+Assert-GeneratedPins 'pins-backend-of-node-program'     { param($p) $p.Backend = 'example-node' } 'is already the name of another backend'
 $BrokerPythonPrograms = $savedPy; $BrokerPythonProgramNames = $savedPyNames
 $BrokerNodePrograms = $savedNode; $BrokerNodeProgramNames = $savedNodeNames
-Assert-GeneratedPins 'pines-backend-de-ambito'            { param($p) $p.Backend = @($BrokerAmbits.Keys)[0] } 'ya es el nombre de otro backend'
-Assert-GeneratedPins 'pines-backend-largo'                { param($p) $p.Backend = 'b' * 65 } 'no es un nombre de backend'
-Assert-GeneratedPins 'pines-generada-huella-ajena'        { param($p) $p.HostKeys[0].Fingerprint = $sshA.HostKeys[0].Fingerprint } 'la documentada es'
+Assert-GeneratedPins 'pins-backend-of-ambit'            { param($p) $p.Backend = @($BrokerAmbits.Keys)[0] } 'is already the name of another backend'
+Assert-GeneratedPins 'pins-backend-long'                { param($p) $p.Backend = 'b' * 65 } 'is not a backend name'
+Assert-GeneratedPins 'pins-generated-foreign-fingerprint'        { param($p) $p.HostKeys[0].Fingerprint = $sshA.HostKeys[0].Fingerprint } 'the documented one is'
 # The generated conf of that table carries the slot as `generated-key` and no `key` line.
 $n++
 $bbConf = New-BrokerSshAgentConf ($generatedTable | ConvertTo-Json -Depth 5 | ConvertFrom-Json -AsHashtable)
 $bbOk = $bbConf.Contains("`ngenerated-key = EXAMPLE_SSH_DEV_SEED example-dev`n") -and -not ($bbConf -cmatch '(?m)^key = ') -and $bbConf.StartsWith('# example-ssh - generated')
 if (-not $bbOk) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($bbOk) { 'ok' } else { 'FAIL' })), 'conf-generada', $(if ($bbOk) { 'una linea generated-key, ninguna key' } else { $bbConf })
+'{0,-4} {1,-44} {2}' -f ($(if ($bbOk) { 'ok' } else { 'FAIL' })), 'conf-generated', $(if ($bbOk) { 'one generated-key line, no key' } else { $bbConf })
 
 # The one-key program template: a synthetic entry with neutral names and a stand-in program. The profile
 # list is swapped for the arms and put back after.
@@ -860,40 +860,40 @@ function Assert-KeyPins([string]$Name, [scriptblock]$Mutate, [string]$Expect, [a
   $script:BrokerApiKeyBackends = $keep
   $ok = if ($Expect -eq '') { $got -eq '' } else { $got -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($got) { $got } else { 'passes' })
 }
-Assert-KeyPins 'clave-limpia'                    $null ''
-Assert-KeyPins 'clave-sin-campo'                 { param($p) $p.Remove('ReviewedHost') } 'le faltan los campos ReviewedHost'
-Assert-KeyPins 'clave-nombre-ajeno'              { param($p) $p.Backend = $BrokerProbeBackend } 'ya es el nombre de otro backend'
-Assert-KeyPins 'clave-nombre-de-ssh'             { param($p) $p.Backend = 'example-ssh-a' } 'ya es el nombre de otro backend'
+Assert-KeyPins 'key-clean'                    $null ''
+Assert-KeyPins 'key-without-field'                 { param($p) $p.Remove('ReviewedHost') } 'is missing the fields ReviewedHost'
+Assert-KeyPins 'key-name-foreign'              { param($p) $p.Backend = $BrokerProbeBackend } 'is already the name of another backend'
+Assert-KeyPins 'key-name-of-ssh'             { param($p) $p.Backend = 'example-ssh-a' } 'is already the name of another backend'
 $BrokerNodePrograms = @(New-NodeEntry); $BrokerNodeProgramNames = @('example-node')
-Assert-KeyPins 'clave-nombre-de-programa-node'   { param($p) $p.Backend = 'example-node' } 'ya es el nombre de otro backend'
-Assert-KeyPins 'clave-prefijo-de-programa-node'  { param($p) $p.StorePrefix = 'EXAMPLE_NODE_'; $p.SecretStore = 'EXAMPLE_NODE_KEY' } "se pisa con 'EXAMPLE_NODE_'"
+Assert-KeyPins 'key-name-of-node-program'   { param($p) $p.Backend = 'example-node' } 'is already the name of another backend'
+Assert-KeyPins 'key-prefix-of-node-program'  { param($p) $p.StorePrefix = 'EXAMPLE_NODE_'; $p.SecretStore = 'EXAMPLE_NODE_KEY' } "overlaps 'EXAMPLE_NODE_'"
 $BrokerNodePrograms = $savedNode; $BrokerNodeProgramNames = $savedNodeNames
-Assert-KeyPins 'clave-sin-su-prefijo'            { param($p) $p.SecretStore = 'EX_A_CLIENT_SECRET' } 'no lleva el prefijo EXAMPLE_KEY_'
-Assert-KeyPins 'clave-pin-en-minusculas'         { param($p) $p.ProgramSha256 = $stubSha.ToLowerInvariant() } 'no es un SHA-256 en mayusculas'
-Assert-KeyPins 'clave-programa-con-ruta'         { param($p) $p.Program = '..\example-mcp.exe' } 'no es un nombre de archivo .exe'
-Assert-KeyPins 'clave-env-con-la-clave'          { param($p) $p.Env['EXAMPLE_API_KEY'] = 'x' } 'la clave entra solo por su secreto'
-Assert-KeyPins 'clave-host-sin-dominio'          { param($p) $p.ReviewedHost = 'localhost' } 'no es un nombre de host'
+Assert-KeyPins 'key-without-its-prefix'            { param($p) $p.SecretStore = 'EX_A_CLIENT_SECRET' } 'does not carry the prefix EXAMPLE_KEY_'
+Assert-KeyPins 'key-pin-lowercase'         { param($p) $p.ProgramSha256 = $stubSha.ToLowerInvariant() } 'is not an uppercase SHA-256'
+Assert-KeyPins 'key-program-with-path'         { param($p) $p.Program = '..\example-mcp.exe' } 'is not an .exe file name'
+Assert-KeyPins 'key-env-with-the-key'          { param($p) $p.Env['EXAMPLE_API_KEY'] = 'x' } 'the key enters only by its secret'
+Assert-KeyPins 'key-host-without-domain'          { param($p) $p.ReviewedHost = 'localhost' } 'is not a host name'
 # Condition 4: a second entry fed by the same stored blob, in any letter case, is refused.
 $twin = $kTable | ConvertTo-Json -Depth 5 | ConvertFrom-Json -AsHashtable
 $twin.Backend = 'example-key-two'; $twin.StorePrefix = 'EXAMPLE_KEY_TWO_'
-Assert-KeyPins 'clave-blob-compartido'           { param($p) $p.SecretStore = 'example_key_api_key' } 'una clave alimenta un solo backend' -Profile @($kTable, $twin)
+Assert-KeyPins 'key-blob-shared'           { param($p) $p.SecretStore = 'example_key_api_key' } 'a key feeds a single backend' -Profile @($kTable, $twin)
 $n++
 $kConf = New-BrokerApiKeyConf $kTable $roots
 $kOk = $kConf.Contains("`nsecret = EXAMPLE_API_KEY from EXAMPLE_KEY_API_KEY`n") -and $kConf.Contains('Reviewed to reach api.example.com only. The broker does not enforce that host') -and
   $kConf.Contains("`nprogram = C:\Program Files\identity-boundary-broker\backends\example-key\example-mcp.exe`n") -and $kConf.Contains("`nenv = EXAMPLE_CACHE_TTL=24h`n")
 if (-not $kOk) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($kOk) { 'ok' } else { 'FAIL' })), 'conf-clave-generada', $(if ($kOk) { 'programa, env, secreto y la nota del host' } else { $kConf })
+'{0,-4} {1,-44} {2}' -f ($(if ($kOk) { 'ok' } else { 'FAIL' })), 'conf-key-generated', $(if ($kOk) { 'program, env, secret and the host note' } else { $kConf })
 $kc = 'backends\example-key.conf'; $ke = 'backends\example-key\example-mcp.exe'
 $addKey = { param($f) $f[$kc] = New-BrokerApiKeyConf $kTable $roots; $f[$ke] = $stubExe }
-Assert-Arm 'clave-fuente-limpia'                 { param($f) & $addKey $f } ''
-Assert-Arm 'clave-conf-con-otra-clave'           { param($f) & $addKey $f; $f[$kc] = $f[$kc] -replace 'from EXAMPLE_KEY_API_KEY', 'from OTHER_API_KEY' } "${kc}: difiere del generado"
-Assert-Arm 'clave-programa-cambiado'             { param($f) & $addKey $f; $f[$ke] = [byte[]](0x4D, 0x5A, 0x00) } 'el pin es'
-Assert-Arm 'clave-archivo-de-mas'                { param($f) & $addKey $f; $f['backends\example-key\helper.dll'] = [byte[]](0x4D, 0x5A) } 'su arbol lleva un solo archivo'
-Assert-Arm 'clave-sin-programa'                  { param($f) & $addKey $f; $f[$ke] = $null } 'el manifiesto no lo fija'
-Assert-Arm 'clave-con-parametros'                { param($f) & $addKey $f; $f['backends\example-key.json'] = '{}' } 'un backend de una clave no lleva archivo de parametros'
-Assert-Arm 'clave-programa-tras-manifiesto'      { param($f) & $addKey $f } 'el pin es' { param($d) [IO.File]::AppendAllText((Join-Path $d $ke), 'x') }
+Assert-Arm 'key-source-clean'                 { param($f) & $addKey $f } ''
+Assert-Arm 'key-conf-with-another-key'           { param($f) & $addKey $f; $f[$kc] = $f[$kc] -replace 'from EXAMPLE_KEY_API_KEY', 'from OTHER_API_KEY' } "${kc}: differs from the generated one"
+Assert-Arm 'key-program-changed'             { param($f) & $addKey $f; $f[$ke] = [byte[]](0x4D, 0x5A, 0x00) } 'the pin is'
+Assert-Arm 'key-file-extra'                { param($f) & $addKey $f; $f['backends\example-key\helper.dll'] = [byte[]](0x4D, 0x5A) } 'its tree carries a single file'
+Assert-Arm 'key-without-program'                  { param($f) & $addKey $f; $f[$ke] = $null } 'the manifest does not pin it'
+Assert-Arm 'key-with-parameters'                { param($f) & $addKey $f; $f['backends\example-key.json'] = '{}' } 'a one-key backend carries no parameter file'
+Assert-Arm 'key-program-after-manifest'      { param($f) & $addKey $f } 'the pin is' { param($d) [IO.File]::AppendAllText((Join-Path $d $ke), 'x') }
 # The program's read from its hash folder, under a scratch programs root: the right bytes come back, a planted file of
 # other bytes and a missing file are refused.
 $progRoot = Join-Path $scratch 'broker-programs'
@@ -908,9 +908,9 @@ function Assert-ProgramRead([string]$Name, [scriptblock]$Plant, [string]$Expect)
   if (-not $ok) { $script:failed++ }
   '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $got
 }
-Assert-ProgramRead 'clave-lee-su-programa'           { [IO.File]::WriteAllBytes((Join-Path $progDir 'example-mcp.exe'), $stubExe) } 'mismos bytes'
-Assert-ProgramRead 'clave-programa-plantado'         { [IO.File]::WriteAllBytes((Join-Path $progDir 'example-mcp.exe'), [byte[]](0x4D, 0x5A, 0x00)) } 'hashea'
-Assert-ProgramRead 'clave-programa-ausente'          $null 'no existe'
+Assert-ProgramRead 'key-reads-its-program'           { [IO.File]::WriteAllBytes((Join-Path $progDir 'example-mcp.exe'), $stubExe) } 'mismos bytes'
+Assert-ProgramRead 'key-program-planted'         { [IO.File]::WriteAllBytes((Join-Path $progDir 'example-mcp.exe'), [byte[]](0x4D, 0x5A, 0x00)) } 'hashes'
+Assert-ProgramRead 'key-program-absent'          $null 'does not exist'
 $BrokerApiKeyBackends = $savedKeys; $BrokerApiKeyBackendNames = $savedKeyNames
 
 # The profile's Google table, validated by ConvertTo-BrokerAmbitTable: copies of the pinned table, each mutated one way, in
@@ -927,17 +927,17 @@ function Assert-Table([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   $ok = if ($Expect -eq '') { $null -eq $msg -and ($t | ConvertTo-Json -Depth 4 -Compress) -ceq ($BrokerAmbits | ConvertTo-Json -Depth 4 -Compress) }
         else { $null -ne $msg -and $msg -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($msg) { $msg } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($msg) { $msg } else { 'passes' })
 }
-Assert-Table 'tabla-viva'                   $null ''
-Assert-Table 'tabla-contexto-de-mas'        { param($d) $d['contexts']['example_otro'] = $d['contexts']['example_a'] } "'example_otro' no tiene backend"
-Assert-Table 'tabla-contexto-faltante'      { param($d) $d['contexts'].Remove('example_b') } "no declara el contexto 'example_b'"
-Assert-Table 'tabla-credencial-cruzada'     { param($d) $d['credentials']['example_b']['client_id'] = 'EX_A_CLIENT_ID' } 'no son EX_B_CLIENT_ID'
-Assert-Table 'tabla-modo-desconocido'       { param($d) $d['contexts']['example_a']['mode'] = 'any' } "modo inesperado 'any'"
-Assert-Table 'tabla-puerto-numerico'        { param($d) $d['contexts']['example_a']['port'] = 8001 } 'puerto inesperado'
-Assert-Table 'tabla-retencion-negativa'     { param($d) $d['contexts']['example_a']['attachment_retention_s'] = -1 } 'retencion inesperada'
-Assert-Table 'tabla-otro-schema'            { param($d) $d['schema'] = 2 } "schema '2'"
-if ($liveTable['contexts'].Count -ne $BrokerAmbits.Count) { Write-Output 'CONTROL: la tabla viva y la del intermediario no tienen la misma cantidad de contextos'; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+Assert-Table 'table-live'                   $null ''
+Assert-Table 'table-context-extra'        { param($d) $d['contexts']['example_other'] = $d['contexts']['example_a'] } "'example_other' has no backend"
+Assert-Table 'table-context-missing'      { param($d) $d['contexts'].Remove('example_b') } "does not declare the context 'example_b'"
+Assert-Table 'table-credential-crossed'     { param($d) $d['credentials']['example_b']['client_id'] = 'EX_A_CLIENT_ID' } 'are not EX_B_CLIENT_ID'
+Assert-Table 'table-mode-unknown'       { param($d) $d['contexts']['example_a']['mode'] = 'any' } "an unexpected mode 'any'"
+Assert-Table 'table-port-numeric'        { param($d) $d['contexts']['example_a']['port'] = 8001 } 'an unexpected port'
+Assert-Table 'table-retention-negative'     { param($d) $d['contexts']['example_a']['attachment_retention_s'] = -1 } 'an unexpected retention'
+Assert-Table 'table-other-schema'            { param($d) $d['schema'] = 2 } "schema '2'"
+if ($liveTable['contexts'].Count -ne $BrokerAmbits.Count) { Write-Output 'CONTROL: the live table and the broker one do not have the same number of contexts'; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 
 # The table's PIN in the profile: the library loads from a scratch copy of the profile whose `GoogleContextsTable` is
 # rebased to reach the same table from the scratch folder. As it is, it must load; a digest off by one character, a
@@ -953,19 +953,19 @@ function Assert-TablePin([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   try { & { param($pp, $lp) $BrokerProfilePath = $pp; . $lp } $p $lib } catch { $msg = $_.Exception.Message }
   $ok = if ($Expect -eq '') { $null -eq $msg } else { $null -ne $msg -and $msg -like "*$Expect*" }
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($msg) { $msg } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($msg) { $msg } else { 'passes' })
 }
-Assert-TablePin 'tabla-pin-tal-cual'          $null ''
-Assert-TablePin 'tabla-pin-otro-digest'       { param($t) $t['Sha256'] = $t['Sha256'].Substring(0, 63) + $(if ($t['Sha256'].EndsWith('0')) { '1' } else { '0' }) } 'el pin es'
-Assert-TablePin 'tabla-pin-ruta-absoluta'     { param($t) $t['Path'] = $BrokerGoogleContextsPath } 'no es una ruta relativa'
-Assert-TablePin 'tabla-pin-archivo-ausente'   { param($t) $t['Path'] = 'no-existe.json' } 'el perfil lo fija y no existe'
-Assert-TablePin 'tabla-pin-sin-digest'        { param($t) $t.Remove('Sha256') } 'necesita Path y un Sha256'
+Assert-TablePin 'table-pin-as-is'          $null ''
+Assert-TablePin 'table-pin-other-digest'       { param($t) $t['Sha256'] = $t['Sha256'].Substring(0, 63) + $(if ($t['Sha256'].EndsWith('0')) { '1' } else { '0' }) } 'the pin is'
+Assert-TablePin 'table-pin-absolute-path'     { param($t) $t['Path'] = $BrokerGoogleContextsPath } 'is not a path relative'
+Assert-TablePin 'table-pin-file-absent'   { param($t) $t['Path'] = 'missing.json' } 'the profile pins it and it does not exist'
+Assert-TablePin 'table-pin-without-digest'        { param($t) $t.Remove('Sha256') } 'needs a Path and an uppercase Sha256'
 
 # The work folder: the profile names one folder under %LOCALAPPDATA%, and nothing else in the release scripts builds a
 # path there. The neutral profile's name must give exactly that root; a missing key and every name that is not one
 # plain folder name must stop the load with its reason.
 $wantWork = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'example-broker-work')
-Write-Cell 'carpeta-de-trabajo-del-perfil' ((Get-BrokerWorkRoot) -ceq $wantWork) "raiz: $(Get-BrokerWorkRoot)"
+Write-Cell 'work-folder-of-the-profile' ((Get-BrokerWorkRoot) -ceq $wantWork) "root: $(Get-BrokerWorkRoot)"
 function Assert-WorkFolder([string]$Name, [scriptblock]$Mutate, [string]$Expect) {
   $script:n++
   $doc = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($BrokerProfilePath)) | ConvertFrom-Json -AsHashtable
@@ -977,25 +977,25 @@ function Assert-WorkFolder([string]$Name, [scriptblock]$Mutate, [string]$Expect)
   try { & { param($pp, $lp) $BrokerProfilePath = $pp; . $lp } $p $lib } catch { $msg = $_.Exception.Message }
   $ok = $null -ne $msg -and $msg -like "*$Expect*"
   if (-not $ok) { $script:failed++ }
-  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($msg) { $msg } else { 'pasa' })
+  '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, $(if ($msg) { $msg } else { 'passes' })
 }
-Assert-WorkFolder 'carpeta-de-trabajo-ausente'      { param($d) $d.Remove('WorkFolder') } "no declara 'WorkFolder'"
-Assert-WorkFolder 'carpeta-de-trabajo-subcarpeta'   { param($d) $d['WorkFolder'] = 'example\work' } 'no es un nombre de carpeta'
-Assert-WorkFolder 'carpeta-de-trabajo-absoluta'     { param($d) $d['WorkFolder'] = 'C:\example-work' } 'no es un nombre de carpeta'
-Assert-WorkFolder 'carpeta-de-trabajo-padre'        { param($d) $d['WorkFolder'] = '..' } 'no es un nombre de carpeta'
-Assert-WorkFolder 'carpeta-de-trabajo-dos-puntos'   { param($d) $d['WorkFolder'] = 'example..work' } 'no es un nombre de carpeta'
-Assert-WorkFolder 'carpeta-de-trabajo-punto-final'  { param($d) $d['WorkFolder'] = 'example-work.' } 'no es un nombre de carpeta'
-Assert-WorkFolder 'carpeta-de-trabajo-vacia'        { param($d) $d['WorkFolder'] = '' } 'no es un nombre de carpeta'
+Assert-WorkFolder 'work-folder-absent'      { param($d) $d.Remove('WorkFolder') } "does not declare 'WorkFolder'"
+Assert-WorkFolder 'work-folder-subfolder'   { param($d) $d['WorkFolder'] = 'example\work' } 'is not a folder name'
+Assert-WorkFolder 'work-folder-absolute'     { param($d) $d['WorkFolder'] = 'C:\example-work' } 'is not a folder name'
+Assert-WorkFolder 'work-folder-parent'        { param($d) $d['WorkFolder'] = '..' } 'is not a folder name'
+Assert-WorkFolder 'work-folder-two-dots'   { param($d) $d['WorkFolder'] = 'example..work' } 'is not a folder name'
+Assert-WorkFolder 'work-folder-final-dot'  { param($d) $d['WorkFolder'] = 'example-work.' } 'is not a folder name'
+Assert-WorkFolder 'work-folder-empty'        { param($d) $d['WorkFolder'] = '' } 'is not a folder name'
 # Every path under %LOCALAPPDATA% goes through Get-BrokerWorkRoot: the library builds it once, the generator never.
 $libText = [IO.File]::ReadAllText($lib)
 $libLocal = ([regex]::Matches($libText, "GetFolderPath\('LocalApplicationData'\)")).Count
 $genLocal = ([regex]::Matches($genText, "GetFolderPath\('LocalApplicationData'\)")).Count
-Write-Cell 'carpeta-de-trabajo-un-solo-lugar' ($libLocal -eq 1 -and $genLocal -eq 0) "en la libreria: $libLocal, en el generador: $genLocal"
+Write-Cell 'work-folder-one-place' ($libLocal -eq 1 -and $genLocal -eq 0) "in the library: $libLocal, in the generator: $genLocal"
 
 # The broker's own load (`--check-config`) on a rebased scratch root, with the real release binary. The old layout
 # (program tree named for no backend) is the positive control: it must reproduce the refusal of the 2026-11-02 install.
 $brokerExe = [IO.Path]::Combine((Split-Path -Parent $PSScriptRoot), 'target', 'release', 'broker.exe')
-if (-not (Test-Path -LiteralPath $brokerExe)) { Write-Output "CONTROL: no hay $brokerExe para la carga"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not (Test-Path -LiteralPath $brokerExe)) { Write-Output "CONTROL: there is no $brokerExe for the load"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $installRoots = [pscustomobject]@{ Install = (Get-BrokerRoots).Install; State = (Get-BrokerRoots).State }
 function Assert-Load([string]$Name, [scriptblock]$Mutate, [bool]$ExpectPass, [string]$Expect) {
   $script:n++
@@ -1011,26 +1011,26 @@ function Assert-Load([string]$Name, [scriptblock]$Mutate, [bool]$ExpectPass, [st
   if (-not $ok) { $script:failed++ }
   '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, "sale $($pf.ExitCode): $(if ($text.Length -gt 150) { $text.Substring(0, 150) } else { $text })"
 }
-Assert-Load 'carga-limpia' $null $true ''
-Assert-Load 'carga-layout-viejo' { param($d)
+Assert-Load 'load-clean' $null $true ''
+Assert-Load 'load-old-layout' { param($d)
   Rename-Item -LiteralPath (Join-Path $d "backends\$BrokerProgramBackend") -NewName 'google-workspace'
   foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $d 'backends') -Filter *.conf)) {
     $t = [IO.File]::ReadAllText($f.FullName)
     [IO.File]::WriteAllText($f.FullName, $t.Replace("backends\$BrokerProgramBackend\python.exe", 'backends\google-workspace\python.exe'), $utf8)
   } } $false 'has no google-workspace.conf beside it'
-Assert-Load 'carga-sin-menos-I' { param($d)
+Assert-Load 'load-without-dash-I' { param($d)
   foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $d 'backends') -Filter *.conf)) {
     $t = [IO.File]::ReadAllText($f.FullName)
     [IO.File]::WriteAllText($f.FullName, $t.Replace("arg = -I`n", ''), $utf8)
   } } $false 'first arg must be -I'
 # The broker's own parser on the first generated ssh-agent conf: it loads (host-key types, fingerprints and stored names
 # as `parse_ssh_agent` reads them), and a host key under 2048 bits is refused by the broker itself.
-Assert-Load 'carga-ssh-a' { param($d)
+Assert-Load 'load-ssh-a' { param($d)
   [IO.File]::WriteAllText((Join-Path $d "backends\$($sshA.Backend).conf"), (New-BrokerSshAgentConf $sshA), $utf8) } $true ''
 # Both ssh-agent backends of the profile load side by side, each on its own pipe.
-Assert-Load 'carga-ssh-a-y-b' { param($d)
+Assert-Load 'load-ssh-a-and-b' { param($d)
   foreach ($t in $BrokerSshAgents) { [IO.File]::WriteAllText((Join-Path $d "backends\$($t.Backend).conf"), (New-BrokerSshAgentConf $t), $utf8) } } $true ''
-Assert-Load 'carga-ssh-a-host-corto' { param($d)
+Assert-Load 'load-ssh-a-short-host' { param($d)
   # A well-formed RSA blob with a 1024-bit modulus (129 bytes with its sign byte), so the refusal is the size's.
   $str = { param([byte[]]$b) [byte[]]((, [byte]0) * 3 + [byte]$b.Length) + $b }
   $blob = (& $str ([Text.Encoding]::ASCII.GetBytes('ssh-rsa'))) + (& $str ([byte[]](1, 0, 1))) + (& $str ([byte[]](, [byte]0) + [byte[]](, [byte]0xC5) * 128))
@@ -1038,12 +1038,12 @@ Assert-Load 'carga-ssh-a-host-corto' { param($d)
   [IO.File]::WriteAllText((Join-Path $d "backends\$($sshA.Backend).conf"), "kind = ssh-agent`nkey = EX_SSH_A_ONE_SEED $($sshA.Keys[0].Fingerprint) example-one`nhost-key = $short`n", $utf8) } $false 'host-key: an RSA modulus under 2048 bits'
 # The broker's own parser on the generated conf of the table outside the profile, with a generated key: it loads, so
 # the conf syntax the generator writes for a generated slot is the one the service reads.
-Assert-Load 'carga-ssh-generada' { param($d)
+Assert-Load 'load-ssh-generated' { param($d)
   [IO.File]::WriteAllText((Join-Path $d 'backends\example-ssh.conf'), (New-BrokerSshAgentConf ($generatedTable | ConvertTo-Json -Depth 5 | ConvertFrom-Json -AsHashtable)), $utf8) } $true ''
 # The broker's own parser on a Node program's generated conf and the tree its pins make (the neutral entry's stand-in
 # node.exe): a program with no CPython mark keeps its own arguments, so the load passes with node.exe as the program
 # and the entry as its one arg.
-Assert-Load 'carga-programa-node' { param($d)
+Assert-Load 'load-node-program' { param($d)
   [void](New-BrokerNodeProgramTree (New-NodeEntry) (Join-Path $d 'backends\example-node'))
   [IO.File]::WriteAllText((Join-Path $d 'backends\example-node.conf'), (New-BrokerNodeProgramConf (New-NodeEntry) $installRoots), $utf8) } $true ''
 
@@ -1066,99 +1066,100 @@ function Assert-SourceLoad([string]$Name, [scriptblock]$Mutate, [bool]$ExpectOk)
   $text = ($load.Lines | ForEach-Object { $_.Trim() }) -join ' | '
   '{0,-4} {1,-44} {2}' -f ($(if ($ok) { 'ok' } else { 'FAIL' })), $Name, "Ok=$($load.Ok): $(if ($text.Length -gt 220) { $text.Substring(0, 220) } else { $text })"
 }
-Assert-SourceLoad 'carga-sonda' $null $true
-Assert-SourceLoad 'carga-sonda-sin-carpeta-pyvenv' { param($d) Remove-Item -LiteralPath (Join-Path $d "backends\$BrokerProbeBackend\pyvenv.cfg") -Recurse -Force } $false
-Assert-SourceLoad 'carga-sonda-con-otro-backend-roto' { param($d)
+Assert-SourceLoad 'load-probe' $null $true
+Assert-SourceLoad 'load-probe-without-pyvenv-folder' { param($d) Remove-Item -LiteralPath (Join-Path $d "backends\$BrokerProbeBackend\pyvenv.cfg") -Recurse -Force } $false
+Assert-SourceLoad 'load-probe-with-another-broken-backend' { param($d)
   $f = Join-Path $d "backends\$BrokerProgramBackend.conf"
   [IO.File]::WriteAllText($f, ([IO.File]::ReadAllText($f)).Replace("arg = -I`n", ''), $utf8) } $false
 
 # Sabotaged copy: the prefix comparison always true. The swap must then pass - else the arm never reached the check.
-# Every sabotaged copy is loaded from the scratch, so the library's own dot-source finds its dependency there too.
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'NpmClosure.ps1') -Destination $scratch
+# Every sabotaged copy is loaded from the scratch, so the library's own dot-source finds its dependency and its message
+# table there too.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'NpmClosure.ps1'), (Join-Path $PSScriptRoot 'messages.en.json') -Destination $scratch
 $text = [IO.File]::ReadAllText($lib)
 $needle = '$ownPrefix = $store.StartsWith($a.Prefix, [StringComparison]::OrdinalIgnoreCase)'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: la comparacion de prefijo no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the prefix comparison is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, '$ownPrefix = $true'), $utf8)
 . $sabotaged
-$r = Test-BrokerInstallSource (New-Source 'saboteado-deja-pasar-el-cruce' { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_', 'EX_A_' }) $roots
+$r = Test-BrokerInstallSource (New-Source 'sabotaged-lets-the-crossing-through' { param($f) $f[$gwB] = $f[$gwB] -replace 'EX_B_', 'EX_A_' }) $roots
 $caught = $r.Refusals.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-el-cruce', $(if ($caught) { 'el cruce paso con la comparacion anulada' } else { $r.Refusals -join ' | ' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-the-crossing-through', $(if ($caught) { 'the crossing passed with the comparison neutered' } else { $r.Refusals -join ' | ' })
 . $lib
 
 # Second sabotaged copy: the Python program's conf judge never called. The example's write mode must then pass - else
 # that arm never reached the judge. Dot-sourcing a copy reloads the profile's entries, so the example is set again.
 $needle = 'foreach ($r in (Get-BrokerPythonProgramConfRefusals $rel $ptext $pins $Roots)) { $out.Add($r) }'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: el juez del conf de los programas Python no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the conf judge of the Python programs is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-mode.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, ''), $utf8)
 . $sabotaged
 $BrokerPythonPrograms = @(New-PyEntry); $BrokerPythonProgramNames = @('example-py')
-$r = Test-BrokerInstallSource (New-Source 'saboteado-deja-pasar-escritura' { param($f) $f[$pyC] = $f[$pyC] -replace 'EXAMPLE_MODE=read', 'EXAMPLE_MODE=write' } -WithPythonProgram) $roots
+$r = Test-BrokerInstallSource (New-Source 'sabotaged-lets-the-write-through' { param($f) $f[$pyC] = $f[$pyC] -replace 'EXAMPLE_MODE=read', 'EXAMPLE_MODE=write' } -WithPythonProgram) $roots
 $caught = $r.Refusals.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-escritura', $(if ($caught) { 'la escritura paso con el chequeo anulado' } else { $r.Refusals -join ' | ' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-the-write-through', $(if ($caught) { 'the write passed with the check neutered' } else { $r.Refusals -join ' | ' })
 . $lib
 
 # Third sabotaged copy: the ssh-agent conf's equality judge neutered. A foreign host key must then pass.
 $needle = 'if ($Text -cne $want) {'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: el juez del conf ssh-agent no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the ssh-agent conf judge is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-ssh-agent.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, 'if ($false) {'), $utf8)
 . $sabotaged
-$r = Test-BrokerInstallSource (New-Source 'saboteado-deja-pasar-host-ajeno' { param($f) $f[$sa] = $f[$sa].Replace($hostAEd25519, $foreignBlob) } -WithSshAgent) $roots
+$r = Test-BrokerInstallSource (New-Source 'sabotaged-lets-a-foreign-host-through' { param($f) $f[$sa] = $f[$sa].Replace($hostAEd25519, $foreignBlob) } -WithSshAgent) $roots
 $caught = $r.Refusals.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-host-ajeno', $(if ($caught) { 'el host ajeno paso con el juez anulado' } else { $r.Refusals -join ' | ' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-a-foreign-host-through', $(if ($caught) { 'the foreign host passed with the judge neutered' } else { $r.Refusals -join ' | ' })
 . $lib
 
 # Fourth sabotaged copy: the copy's byte equality neutered. The one-byte-off copy must then pass as a copy.
 $needle = 'if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$files[$key[0]], [byte[]]$ibytes)) {'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: la igualdad de las copias no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the equality of the copies is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-copy.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, 'if ($false) {'), $utf8)
 . $sabotaged
 $BrokerPythonPrograms = @(New-PyEntry); $BrokerPythonProgramNames = @('example-py')
 Set-Installed @{ $tg = $serving + ' ' }
-$r = Test-BrokerInstallSource (New-Source 'saboteado-deja-pasar-copia-distinta' $asServed -WithPythonProgram -R $copyRoots) $copyRoots -Copied @($tg)
+$r = Test-BrokerInstallSource (New-Source 'sabotaged-lets-a-different-copy-through' $asServed -WithPythonProgram -R $copyRoots) $copyRoots -Copied @($tg)
 $caught = $r.Refusals.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-copia-distinta', $(if ($caught) { 'la copia distinta paso con la igualdad anulada' } else { $r.Refusals -join ' | ' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-a-different-copy-through', $(if ($caught) { 'the different copy passed with the equality neutered' } else { $r.Refusals -join ' | ' })
 . $lib
 
 # Fifth sabotaged copy: the one-key program's hash check neutered. The planted program must then be read.
-$needle = 'if ($got -cne $Pins.ProgramSha256) { throw "$path hashea $got, no $($Pins.ProgramSha256)" }'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: el chequeo del programa de una clave no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+$needle = 'if ($got -cne $Pins.ProgramSha256) { throw (Get-BrokerMessage ''binary.hash-mismatch'' "$path" "$got" "$($Pins.ProgramSha256)") }'
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the check of the one-key program is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-key-program.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, ''), $utf8)
 . $sabotaged
 if (Test-Path -LiteralPath $progRoot) { Remove-Item -LiteralPath $progRoot -Recurse -Force }
 [void][IO.Directory]::CreateDirectory($progDir)
 [IO.File]::WriteAllBytes((Join-Path $progDir 'example-mcp.exe'), [byte[]](0x4D, 0x5A, 0x00))
-$got = try { [void](Read-BrokerApiKeyProgram $kTable -ProgramsRoot $progRoot); 'leido' } catch { $_.Exception.Message }
-$caught = $got -eq 'leido'
+$got = try { [void](Read-BrokerApiKeyProgram $kTable -ProgramsRoot $progRoot); 'read' } catch { $_.Exception.Message }
+$caught = $got -eq 'read'
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-programa-plantado', $(if ($caught) { 'el programa plantado se leyo con el chequeo anulado' } else { $got })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-a-planted-program-through', $(if ($caught) { 'the planted program was read with the check neutered' } else { $got })
 . $lib
 
 # Sixth sabotaged copy: the Node program's tree judgement never called. A planted `logs` folder must then pass.
 $needle = 'foreach ($r in (Get-BrokerNodeProgramTreeRefusals $pins $manifested)) { $refusals.Add($r) }'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: el juicio del arbol de los programas Node no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the tree judgement of the Node programs is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-node-tree.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, ''), $utf8)
 . $sabotaged
 $BrokerNodePrograms = @(New-NodeEntry); $BrokerNodeProgramNames = @('example-node')
-$r = Test-BrokerInstallSource (New-Source 'saboteado-deja-pasar-logs-node' $null { param($d)
+$r = Test-BrokerInstallSource (New-Source 'sabotaged-lets-node-logs-through' $null { param($d)
   [void][IO.Directory]::CreateDirectory((Join-Path $d "$ndApp\logs")); [IO.File]::WriteAllText((Join-Path $d "$ndApp\logs\x.log"), "x`n"); Update-Manifest $d } -WithNodeProgram) $roots
 $caught = $r.Refusals.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-logs-node', $(if ($caught) { 'la carpeta logs paso con el juicio del arbol anulado' } else { $r.Refusals -join ' | ' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-node-logs-through', $(if ($caught) { 'the logs folder passed with the tree judgement neutered' } else { $r.Refusals -join ' | ' })
 . $lib
 
 # Seventh sabotaged copy: the clone's git arguments without the two flags. The hostile repo's config must then run.
 $needle = "@('-c', 'core.hooksPath=NUL', '-c', 'core.fsmonitor=false', '-C', `$RepoDir)"
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: los argumentos de git del clone no estan en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the git arguments of the clone are not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-clone-git.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, "@('-C', `$RepoDir)"), $utf8)
 . $sabotaged
@@ -1168,13 +1169,13 @@ git @gitArgs status --porcelain | Out-Null
 $fired = @(Get-ChildItem -LiteralPath $gitMarks -File | ForEach-Object Name)
 $caught = $fired.Count -gt 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-git-del-clone-sin-banderas', $(if ($caught) { "la config del repo corrio: $($fired -join ', ')" } else { 'no corrio nada; el brazo no distingue las banderas' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-clone-git-without-flags', $(if ($caught) { "the repo config ran: $($fired -join ', ')" } else { 'nothing ran, so the arm does not tell the flags apart' })
 . $lib
 
 # Eighth sabotaged copy: the hand-out's prefix comparison never true. A backend's secret must then pass as a hand-out's
 # store - else the arm never reached the backend-secret rule.
 $needle = 'if ($upper.StartsWith("$p".ToUpperInvariant(), [StringComparison]::Ordinal)) {'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: la condicion de prefijo de los hand-outs no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the prefix condition of the hand-outs is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-handout-prefix.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, 'if ($false) {'), $utf8)
 . $sabotaged
@@ -1182,21 +1183,121 @@ $e = [ordered]@{}; foreach ($k in $hoDb.Keys) { $e[$k] = $hoDb[$k] }; $e.SecretS
 $bad = Get-BrokerHandoutPinRefusals $e
 $caught = $bad.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-secreto-de-backend', $(if ($caught) { 'el secreto de un backend paso como hand-out con la condicion anulada' } else { $bad -join ' | ' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-a-backend-secret-through', $(if ($caught) { 'the secret of a backend passed as a hand-out with the condition neutered' } else { $bad -join ' | ' })
 . $lib
 
 # Ninth sabotaged copy: the hand-out conf's equality judge never called. A conf with another variable must then pass.
 $needle = 'foreach ($r in (Get-BrokerHandoutConfRefusals $rel $htext $pins)) { $out.Add($r) }'
-if (-not $text.Contains($needle)) { Write-Output "CONTROL: el juez del conf de los hand-outs no esta en $lib como se espera"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the conf judge of the hand-outs is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
 $sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-handout-conf.ps1'
 [IO.File]::WriteAllText($sabotaged, $text.Replace($needle, ''), $utf8)
 . $sabotaged
-$r = Test-BrokerInstallSource (New-Source 'saboteado-deja-pasar-conf-de-hand-out' { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'env = PGPASSWORD', 'env = POSTGRES_PASSWORD' }) $roots
+$r = Test-BrokerInstallSource (New-Source 'sabotaged-lets-a-hand-out-conf-through' { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'env = PGPASSWORD', 'env = POSTGRES_PASSWORD' }) $roots
 $caught = $r.Refusals.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
-'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'saboteado-deja-pasar-conf-de-hand-out', $(if ($caught) { 'el conf cambiado paso con el juez anulado' } else { $r.Refusals -join ' | ' })
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-a-hand-out-conf-through', $(if ($caught) { 'the changed conf passed with the judge neutered' } else { $r.Refusals -join ' | ' })
 . $lib
 
+# THE MESSAGE TABLE. Every text the release scripts print is an id of `messages.en.json`, and a profile's catalog may
+# give some ids in another language. Statically, every Get-BrokerMessage call names a literal id of the table with as
+# many arguments as its placeholders, and every id of the table is named by some call. The refusals of one set of
+# script texts; the caller checks the ids left unnamed.
+function Get-MessageCallRefusals([Collections.IDictionary]$Texts, [Collections.Generic.HashSet[string]]$Used) {
+  $bad = [Collections.Generic.List[string]]::new()
+  foreach ($name in $Texts.Keys) {
+    $tk = $null; $er = $null
+    $tree = [Management.Automation.Language.Parser]::ParseInput($Texts[$name], [ref]$tk, [ref]$er)
+    if ($er.Count) { $bad.Add("${name}: does not parse"); continue }
+    foreach ($c in $tree.FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Get-BrokerMessage' }, $true)) {
+      $elements = @($c.CommandElements | Select-Object -Skip 1)
+      $at = "${name}:$($c.Extent.StartLineNumber)"
+      if ($elements.Count -eq 0 -or $elements[0] -isnot [Management.Automation.Language.StringConstantExpressionAst]) { $bad.Add("${at}: the id is not a literal"); continue }
+      $id = $elements[0].Value; [void]$Used.Add($id)
+      if (-not $BrokerMessagesEn.ContainsKey($id)) { $bad.Add("${at}: '$id' is not in the table"); continue }
+      if (@($elements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] }).Count) { $bad.Add("${at}: '$id' takes no named parameter"); continue }
+      if ($elements.Count - 1 -ne $BrokerMessageArity[$id]) { $bad.Add("${at}: '$id' takes $($BrokerMessageArity[$id]) argument(s), given $($elements.Count - 1)") }
+    }
+  }
+  ,$bad
+}
+$releaseTexts = [ordered]@{}
+foreach ($name in 'BrokerInstallSource.ps1', 'New-BrokerInstallSource.ps1', 'NpmClosure.ps1', 'Test-BrokerSourceChain.ps1') {
+  $releaseTexts[$name] = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $name))
+}
+$usedIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$callBad = Get-MessageCallRefusals $releaseTexts $usedIds
+foreach ($id in $BrokerMessagesEn.Keys) { if (-not $usedIds.Contains($id)) { $callBad.Add("'$id' is named by no call") } }
+Write-Cell 'messages-calls-match-the-table' ($callBad.Count -eq 0 -and $usedIds.Count -gt 0) $(if ($callBad.Count) { $callBad -join ' | ' } else { "$($usedIds.Count) ids, every call matches" })
+# Its control: a call with one argument short and a call to an id the table lacks are both refused.
+$ctlBad = Get-MessageCallRefusals ([ordered]@{ 'control.ps1' = "Get-BrokerMessage 'profile.key-missing' ""x""`nGet-BrokerMessage 'example.no-such-id'" }) ([Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal))
+Write-Cell 'messages-calls-control' ($ctlBad.Count -eq 2) ($ctlBad -join ' | ')
+
+# The reader, with the neutral profile, which names no catalog: English, each placeholder replaced once, and a wrong
+# number of arguments or an unknown id refused.
+Write-Cell 'messages-english-by-default' ((Get-BrokerMessage 'profile.key-missing' 'p' 'k') -ceq "p: the profile does not declare 'k'") (Get-BrokerMessage 'profile.key-missing' 'p' 'k')
+$once = Get-BrokerMessage 'table.mode-unexpected' '{1}' 'x' 'y'
+Write-Cell 'messages-argument-is-not-a-template' ($once -ceq "{1}: 'x' has an unexpected mode 'y'") $once
+$msg = $null; try { [void](Get-BrokerMessage 'profile.key-missing' 'p') } catch { $msg = $_.Exception.Message }
+Write-Cell 'messages-wrong-arity-refused' ($null -ne $msg -and $msg -ceq (Get-BrokerMessage 'messages.argument-count' 'profile.key-missing' '2' '1')) "$msg"
+$msg = $null; try { [void](Get-BrokerMessage 'example.no-such-id') } catch { $msg = $_.Exception.Message }
+Write-Cell 'messages-unknown-id-refused' ($null -ne $msg -and $msg -ceq (Get-BrokerMessage 'messages.unknown-id' 'example.no-such-id')) "$msg"
+
+# A profile's catalog, loaded from a scratch copy of the profile that pins it. $Mutate edits the profile document after
+# the pin is written, and gets the catalog's path. A refusal is matched with Contains, never -like: the placeholder
+# refusal prints its sets in brackets, which -like reads as a wildcard class.
+function Invoke-CatalogLoad([string]$Name, [string]$CatalogText, [string]$Library = $lib, [scriptblock]$Mutate) {
+  $cat = Join-Path $scratch "catalog-$Name.json"
+  [IO.File]::WriteAllText($cat, $CatalogText, $utf8)
+  $doc = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($BrokerProfilePath)) | ConvertFrom-Json -AsHashtable
+  $doc['GoogleContextsTable']['Path'] = [IO.Path]::GetRelativePath($scratch, $BrokerGoogleContextsPath)
+  $doc['Messages'] = [ordered]@{ Path = "catalog-$Name.json"; Sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($cat))) }
+  if ($Mutate) { & $Mutate $doc $cat }
+  $p = Join-Path $scratch "profile-catalog-$Name.json"
+  [IO.File]::WriteAllText($p, ($doc | ConvertTo-Json -Depth 8), $utf8)
+  $err = $null; $texts = @()
+  try { $texts = @(& { param($pp, $lp) $BrokerProfilePath = $pp; . $lp; Get-BrokerMessage 'profile.key-missing' 'p' 'k'; Get-BrokerMessage 'table.schema' 'p' 's' } $p $Library) }
+  catch { $err = $_.Exception.Message }
+  [pscustomobject]@{ Texts = $texts; Error = $err; Catalog = $cat }
+}
+$c = Invoke-CatalogLoad 'override' '{ "profile.key-missing": "{0}: OVERRIDDEN ''{1}''" }'
+Write-Cell 'messages-catalog-applied' ($null -eq $c.Error -and $c.Texts.Count -eq 2 -and $c.Texts[0] -ceq "p: OVERRIDDEN 'k'" -and $c.Texts[1] -ceq "p: schema 's', expected 1") "$($c.Error)$($c.Texts -join ' | ')"
+$c = Invoke-CatalogLoad 'unknown-id' '{ "example.no-such-id": "x" }'
+$want = Get-BrokerMessage 'messages.catalog-unknown-id' $c.Catalog 'example.no-such-id'
+Write-Cell 'messages-catalog-unknown-id-refused' ($null -ne $c.Error -and $c.Error.Contains($want)) "$($c.Error)"
+$mismatch = '{ "profile.key-missing": "{0}: OVERRIDDEN" }'
+$c = Invoke-CatalogLoad 'placeholders' $mismatch
+$want = Get-BrokerMessage 'messages.catalog-placeholders' $c.Catalog 'profile.key-missing' '0' '0,1'
+Write-Cell 'messages-catalog-placeholders-refused' ($null -ne $c.Error -and $c.Error.Contains($want)) "$($c.Error)"
+$c = Invoke-CatalogLoad 'not-text' '{ "profile.key-missing": 7 }'
+$want = Get-BrokerMessage 'messages.catalog-not-text' $c.Catalog 'profile.key-missing'
+Write-Cell 'messages-catalog-not-text-refused' ($null -ne $c.Error -and $c.Error.Contains($want)) "$($c.Error)"
+$c = Invoke-CatalogLoad 'changed-after-pin' '{ "profile.key-missing": "{0}: OVERRIDDEN ''{1}''" }' -Mutate { param($d, $cat) [IO.File]::AppendAllText($cat, ' ') }
+Write-Cell 'messages-catalog-pin-refused' ($null -ne $c.Error -and $c.Error -like '*the pin is*') "$($c.Error)"
+$c = Invoke-CatalogLoad 'rooted' '{ }' -Mutate { param($d, $cat) $d['Messages']['Path'] = $cat }
+Write-Cell 'messages-catalog-rooted-path-refused' ($null -ne $c.Error -and $c.Error -like '*is not a path relative*') "$($c.Error)"
+
+# The English table itself: a text whose placeholders are not 0 to n-1 stops the load. The library and its dependency
+# are copied beside a table with one such text.
+$tableDir = Join-Path $scratch 'table-gap'
+[void][IO.Directory]::CreateDirectory($tableDir)
+Copy-Item -LiteralPath $lib, (Join-Path $PSScriptRoot 'NpmClosure.ps1') -Destination $tableDir
+$gapTable = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'messages.en.json')) | ConvertFrom-Json -AsHashtable
+$gapTable['profile.key-missing'] = "{0}: the profile does not declare '{2}'"
+[IO.File]::WriteAllText((Join-Path $tableDir 'messages.en.json'), ($gapTable | ConvertTo-Json -EscapeHandling Default), $utf8)
+$msg = $null; try { & { param($lp) . $lp } (Join-Path $tableDir 'BrokerInstallSource.ps1') } catch { $msg = $_.Exception.Message }
+Write-Cell 'messages-table-placeholders-contiguous' ($null -ne $msg -and $msg -like "*the placeholders of 'profile.key-missing' are not*") "$msg"
+
+# Sabotaged copy: the catalog's placeholder comparison never true. The mismatched catalog must then load - else the
+# placeholder arm never reached the comparison.
+$needle = 'if ($mine -cne $english) {'
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the placeholder comparison of the catalog is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+$sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-messages.ps1'
+[IO.File]::WriteAllText($sabotaged, $text.Replace($needle, 'if ($false) {'), $utf8)
+$c = Invoke-CatalogLoad 'placeholders-sabotaged' $mismatch -Library $sabotaged
+$caught = $null -eq $c.Error
+$n++; if (-not $caught) { $failed++ }
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-a-placeholder-mismatch-through', $(if ($caught) { 'the mismatched catalog loaded with the comparison neutered' } else { $c.Error })
+
 Remove-Item -LiteralPath $scratch -Recurse -Force
-"$($n - $failed)/$n como se esperaba"
+"$($n - $failed)/$n as expected"
 exit ([int]($failed -gt 0))

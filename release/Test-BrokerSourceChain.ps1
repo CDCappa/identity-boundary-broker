@@ -31,18 +31,18 @@ $links = foreach ($raw in [IO.File]::ReadAllLines($ChainFile)) {
   $line = $raw.Trim()
   if (-not $line -or $line.StartsWith('#')) { continue }
   $m = [regex]::Match($line, '^([0-9A-Fa-f]{64})\s+(\S+)\s+(.+)$')
-  if (-not $m.Success) { throw "linea de cadena mal formada: '$line' (se espera '<sha256>  <backend>  <carpeta>')" }
+  if (-not $m.Success) { throw (Get-BrokerMessage 'chainfile.line' "$line") }
   [pscustomobject]@{ Sha256 = $m.Groups[1].Value; Backend = $m.Groups[2].Value; Source = $m.Groups[3].Value.Trim() }
 }
-if (-not @($links).Count) { throw "$ChainFile no tiene ningun eslabon" }
+if (-not @($links).Count) { throw (Get-BrokerMessage 'chainfile.empty' "$ChainFile") }
 
-"cadena de fuentes, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'), $(@($links).Count) eslabon(es), archivo $ChainFile"
+(Get-BrokerMessage 'chainfile.header' "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')" "$(@($links).Count)" "$ChainFile")
 $r = Test-BrokerSourceChain $InstallRoot @($links)
 $r.Lines
 if ($r.Refusals.Count) {
-  "NO ENCAJA ($($r.Refusals.Count)):"
+  (Get-BrokerMessage 'chainfile.mismatch' "$($r.Refusals.Count)")
   $r.Refusals | ForEach-Object { "  $_" }
   exit 1
 }
-'ENCAJA: cada eslabon agrega su backend sobre exactamente el arbol que deja el anterior'
+(Get-BrokerMessage 'chainfile.fits')
 exit 0

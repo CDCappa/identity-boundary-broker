@@ -32,20 +32,20 @@ function Test-NpmPlainComponent([string]$C) {
 function Get-NpmLockPackages([byte[]]$LockBytes) {
   $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($LockBytes)
   $lock = $text | ConvertFrom-Json -AsHashtable
-  if ($lock['lockfileVersion'] -ne 3) { throw "el lock es version '$($lock['lockfileVersion'])', se espera 3" }
+  if ($lock['lockfileVersion'] -ne 3) { throw (Get-BrokerMessage 'npm.lock-version' "$($lock['lockfileVersion'])") }
   $out = [Collections.Generic.List[object]]::new()
   foreach ($key in $lock['packages'].Keys) {
     if ($key -eq '') { continue }
     $e = $lock['packages'][$key]
-    if ($e['link']) { throw "${key}: es un link; el cierre solo lleva paquetes del registro" }
-    if ($e['hasInstallScript']) { throw "${key}: declara un script de instalacion" }
-    if ($e['dev'] -or $e['optional'] -or $e['inBundle']) { throw "${key}: es dev, optional o bundled; este cierre no los conoce" }
+    if ($e['link']) { throw (Get-BrokerMessage 'npm.link' "${key}") }
+    if ($e['hasInstallScript']) { throw (Get-BrokerMessage 'npm.install-script' "${key}") }
+    if ($e['dev'] -or $e['optional'] -or $e['inBundle']) { throw (Get-BrokerMessage 'npm.dev' "${key}") }
     $resolved = [string]$e['resolved']
     if (-not $resolved.StartsWith('https://registry.npmjs.org/', [StringComparison]::Ordinal) -or -not $resolved.EndsWith('.tgz', [StringComparison]::Ordinal)) {
-      throw "${key}: resolved '$resolved' no es un tarball de https://registry.npmjs.org/"
+      throw (Get-BrokerMessage 'npm.resolved' "${key}" "$resolved")
     }
     $integrity = [string]$e['integrity']
-    if ($integrity -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { throw "${key}: integrity '$integrity' no es un sha512 unico" }
+    if ($integrity -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { throw (Get-BrokerMessage 'npm.integrity' "${key}" "$integrity") }
     $parts = $key.Split('/')
     $ok = $parts.Count -ge 2 -and $parts[0] -ceq 'node_modules'
     $i = 0
@@ -57,10 +57,10 @@ function Get-NpmLockPackages([byte[]]$LockBytes) {
       if (-not (Test-NpmPlainComponent $parts[$i])) { $ok = $false; break }
       $i++
     }
-    if (-not $ok) { throw "${key}: no es una carpeta node_modules\<nombre> con componentes simples" }
+    if (-not $ok) { throw (Get-BrokerMessage 'npm.folder' "${key}") }
     $out.Add([pscustomobject]@{ Folder = $key.Replace('/', '\'); Resolved = $resolved; Integrity = $integrity })
   }
-  if ($out.Count -eq 0) { throw 'el lock no nombra ningun paquete' }
+  if ($out.Count -eq 0) { throw (Get-BrokerMessage 'npm.empty') }
   ,$out
 }
 
@@ -69,7 +69,7 @@ function Get-NpmLockPackages([byte[]]$LockBytes) {
 function Get-NpmTarballFileName([string]$Resolved) {
   $rel = $Resolved.Substring('https://registry.npmjs.org/'.Length)
   $name = $rel.Replace('/-/', '+').Replace('/', '+')
-  if (-not (Test-NpmPlainComponent $name)) { throw "$Resolved da un nombre de archivo no simple '$name'" }
+  if (-not (Test-NpmPlainComponent $name)) { throw (Get-BrokerMessage 'npm.file-name' "$Resolved" "$name") }
   $name
 }
 
@@ -84,7 +84,7 @@ function Test-NpmIntegrity([byte[]]$Bytes, [string]$Integrity) {
 # entry by the reader. Refuses (throws) any entry that is neither a file nor a folder, a path that is empty after the
 # first component, a component the manifest would refuse, and the same path twice in any letter case.
 function Expand-NpmTarball([byte[]]$Tgz, [string]$Dest) {
-  if (Test-Path -LiteralPath $Dest) { throw "$Dest ya existe" }
+  if (Test-Path -LiteralPath $Dest) { throw (Get-BrokerMessage 'path.exists' "$Dest") }
   [void][IO.Directory]::CreateDirectory($Dest)
   $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $ms = [IO.MemoryStream]::new($Tgz)
@@ -95,18 +95,18 @@ function Expand-NpmTarball([byte[]]$Tgz, [string]$Dest) {
       $type = $entry.EntryType
       $isFile = $type -in [Formats.Tar.TarEntryType]::RegularFile, [Formats.Tar.TarEntryType]::V7RegularFile
       $isDir = $type -eq [Formats.Tar.TarEntryType]::Directory
-      if (-not ($isFile -or $isDir)) { throw "$($entry.Name): es una entrada de tipo $type; solo van archivos y carpetas" }
+      if (-not ($isFile -or $isDir)) { throw (Get-BrokerMessage 'npm.entry-type' "$($entry.Name)" "$type") }
       $parts = @($entry.Name.Replace('\', '/').Split('/') | Where-Object { $_ -ne '' })
       if ($parts.Count -lt 2) {
         if ($isDir) { continue }
-        throw "$($entry.Name): no tiene carpeta raiz que quitar"
+        throw (Get-BrokerMessage 'npm.no-root' "$($entry.Name)")
       }
       $rest = $parts[1..($parts.Count - 1)]
-      foreach ($c in $rest) { if (-not (Test-NpmPlainComponent $c)) { throw "$($entry.Name): el componente '$c' no es simple" } }
+      foreach ($c in $rest) { if (-not (Test-NpmPlainComponent $c)) { throw (Get-BrokerMessage 'npm.component' "$($entry.Name)" "$c") } }
       $rel = $rest -join '\'
       $path = [IO.Path]::Combine($Dest, $rel)
       if ($isDir) { [void][IO.Directory]::CreateDirectory($path); continue }
-      if (-not $seen.Add($rel)) { throw "$($entry.Name): el tarball trae $rel dos veces" }
+      if (-not $seen.Add($rel)) { throw (Get-BrokerMessage 'npm.duplicate' "$($entry.Name)" "$rel") }
       [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
       $fs = [IO.FileStream]::new($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
       try { if ($null -ne $entry.DataStream) { $entry.DataStream.CopyTo($fs) } } finally { $fs.Dispose() }
@@ -120,7 +120,7 @@ function Expand-NpmTarball([byte[]]$Tgz, [string]$Dest) {
 # the given bytes, then every lock package unpacked from $TarballDir into its folder. Each tarball is read once,
 # checked against its integrity on those bytes and unpacked from them. Returns the number of packages.
 function New-NpmClosure([string]$Root, [byte[]]$PackageJson, [byte[]]$LockBytes, [string]$TarballDir) {
-  if (Test-Path -LiteralPath $Root) { throw "$Root ya existe" }
+  if (Test-Path -LiteralPath $Root) { throw (Get-BrokerMessage 'path.exists' "$Root") }
   $pkgs = Get-NpmLockPackages $LockBytes
   [void][IO.Directory]::CreateDirectory($Root)
   [IO.File]::WriteAllBytes((Join-Path $Root 'package.json'), $PackageJson)
@@ -131,7 +131,7 @@ function New-NpmClosure([string]$Root, [byte[]]$PackageJson, [byte[]]$LockBytes,
   foreach ($p in $ordered) {
     $file = Join-Path $TarballDir (Get-NpmTarballFileName $p.Resolved)
     $bytes = [IO.File]::ReadAllBytes($file)
-    if (-not (Test-NpmIntegrity $bytes $p.Integrity)) { throw "$file no cumple la integridad del lock para $($p.Folder)" }
+    if (-not (Test-NpmIntegrity $bytes $p.Integrity)) { throw (Get-BrokerMessage 'npm.integrity-mismatch' "$file" "$($p.Folder)") }
     Expand-NpmTarball $bytes (Join-Path $Root $p.Folder)
   }
   $pkgs.Count
@@ -153,11 +153,11 @@ function Compare-NpmTree([string]$A, [string]$B, [string[]]$Exclude = @()) {
   $ma = & $list $A; $mb = & $list $B
   $out = [Collections.Generic.List[string]]::new()
   foreach ($k in $ma.Keys) {
-    if (-not $mb.ContainsKey($k)) { $out.Add("solo en ${A}: $k"); continue }
+    if (-not $mb.ContainsKey($k)) { $out.Add((Get-BrokerMessage 'npm.only-in' "${A}" "$k")); continue }
     $ha = [Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($ma[$k]))
     $hb = [Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($mb[$k]))
-    if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$ha, [byte[]]$hb)) { $out.Add("difiere: $k") }
+    if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$ha, [byte[]]$hb)) { $out.Add((Get-BrokerMessage 'npm.differs' "$k")) }
   }
-  foreach ($k in $mb.Keys) { if (-not $ma.ContainsKey($k)) { $out.Add("solo en ${B}: $k") } }
+  foreach ($k in $mb.Keys) { if (-not $ma.ContainsKey($k)) { $out.Add((Get-BrokerMessage 'npm.only-in' "${B}" "$k")) } }
   [pscustomobject]@{ FilesA = $ma.Count; FilesB = $mb.Count; Differences = $out }
 }

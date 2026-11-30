@@ -118,17 +118,17 @@ $BrokerProfilePath = $ProfilePath
 . (Join-Path $PSScriptRoot 'BrokerInstallSource.ps1')
 
 function Show-Result($r, [string]$Source) {
-  "fuente:        $Source"
-  "manifiesto:    SHA-256 $($r.ManifestSha256)"
+  (Get-BrokerMessage 'gen.result-source' "$Source")
+  (Get-BrokerMessage 'gen.result-manifest' "$($r.ManifestSha256)")
   foreach ($k in $r.Files.Keys) { "  $($r.Files[$k])  $k" }
   if ($r.Copied.Count) {
-    'copiados del arbol instalado, iguales byte a byte a lo que sirve (no se juzgan otra vez contra la libreria):'
+    (Get-BrokerMessage 'gen.result-copied')
     foreach ($c in $r.Copied) { "  $c" }
   }
-  'lineas de secretos:'
+  (Get-BrokerMessage 'gen.result-secret-lines')
   foreach ($l in $r.SecretLines) { "  $l" }
-  if ($r.Refusals.Count) { "RECHAZADA ($($r.Refusals.Count)):"; foreach ($x in $r.Refusals) { "  $x" } }
-  else { 'CHEQUEO DE AMBITOS: pasa' }
+  if ($r.Refusals.Count) { (Get-BrokerMessage 'gen.result-refused' "$($r.Refusals.Count)"); foreach ($x in $r.Refusals) { "  $x" } }
+  else { (Get-BrokerMessage 'gen.result-pass') }
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Check') {
@@ -157,21 +157,21 @@ $pyInputs = if ($PythonProgram) { Read-BrokerPythonProgramInputs $pyPins }
 $nodePins = if ($NodeProgram) { Get-BrokerNodeProgramTable $NodeProgram }
 # The hand-out's entry. A hand-out without its client would serve a pipe nobody on this machine can ask.
 $hoPins = if ($Handout) { Get-BrokerHandoutTable $Handout }
-if ($Handout -and -not $HandoutSha256) { throw '-Handout va con -HandoutSha256: la fuente lleva handout.exe, y backend add lo coloca si la instalacion no lo tiene' }
-if ($FromSource -and $FromInstalled) { throw '-FromSource y -FromInstalled se excluyen: la base es la fuente anterior o el arbol instalado, no los dos' }
-if ([bool]$FromSource -ne [bool]$FromSourceSha256) { throw '-FromSource va con -FromSourceSha256, la huella firmada de su manifiesto' }
+if ($Handout -and -not $HandoutSha256) { throw (Get-BrokerMessage 'gen.handout-needs-sha') }
+if ($FromSource -and $FromInstalled) { throw (Get-BrokerMessage 'gen.base-exclusive') }
+if ([bool]$FromSource -ne [bool]$FromSourceSha256) { throw (Get-BrokerMessage 'gen.fromsource-needs-sha') }
 # The previous source's pins, read and checked against the signed digest before anything is written.
 $basePins = if ($FromSource) { Read-BrokerSourceBasePins $FromSource $FromSourceSha256 }
 $fromBase = [bool]$FromInstalled -or [bool]$FromSource
 $stagesPython = $PSCmdlet.ParameterSetName -eq 'Build' -and (-not $fromBase -or $PythonProgram)
-if ($stagesPython -and -not $PythonNupkg) { throw '-PythonNupkg falta: esta fuente arma un interprete (sin -FromInstalled, o con -PythonProgram)' }
+if ($stagesPython -and -not $PythonNupkg) { throw (Get-BrokerMessage 'gen.nupkg-missing') }
 if (-not $Out) {
   $Out = [IO.Path]::Combine((Get-BrokerWorkRoot), "broker-install-source-$(Get-Date -Format 'yyyyMMdd-HHmmss')")
 }
-if (Test-Path -LiteralPath $Out) { throw "$Out ya existe; la fuente se arma en una carpeta nueva" }
+if (Test-Path -LiteralPath $Out) { throw (Get-BrokerMessage 'gen.out-exists' "$Out") }
 $head = (git -C $Repo rev-parse HEAD).Trim()
 $dirty = git -C $Repo status --porcelain --untracked-files=no
-if ($dirty) { throw "$Repo tiene cambios sin commitear; la fuente se arma desde un commit" }
+if ($dirty) { throw (Get-BrokerMessage 'gen.repo-dirty' "$Repo") }
 $broker = Get-PinnedBrokerBinary 'broker.exe' $ToolSha256
 # The relay a replace source carries is the INSTALLED one: add ignores the relay, and this way every byte of the
 # source but one .conf is a byte that already serves.
@@ -182,37 +182,37 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 $replacing = $PSCmdlet.ParameterSetName -eq 'Replace'
 # The backends whose replace this generator can produce: the Python programs, each conf regenerated from its entry.
 if ($replacing -and $BrokerPythonProgramNames -cnotcontains $Replace) {
-  throw "-Replace $Replace`: este generador solo arma el reemplazo de $($BrokerPythonProgramNames -join ', ')"
+  throw (Get-BrokerMessage 'gen.replace-unsupported' "$Replace" "$($BrokerPythonProgramNames -join ', ')")
 }
 $copyInstalled = $fromBase -or $Probe -or $replacing
 $copied = @()
 if ($copyInstalled) {
   $newOnes = @(@{ PythonProgram = [bool]$PythonProgram; NodeProgram = [bool]$NodeProgram; SshAgent = [bool]$SshAgent; ApiKey = [bool]$ApiKey; Handout = [bool]$Handout }.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object Key)
-  if ($fromBase -and $newOnes.Count -eq 0) { throw '-FromInstalled y -FromSource arman la fuente de un backend nuevo; van con -PythonProgram, -NodeProgram, -SshAgent, -ApiKey o -Handout (la sonda es -Probe)' }
+  if ($fromBase -and $newOnes.Count -eq 0) { throw (Get-BrokerMessage 'gen.base-needs-backend') }
   # `broker backend add` takes one backend at a time (its pending folder holds one).
-  if ($fromBase -and $newOnes.Count -gt 1) { throw "-FromInstalled y -FromSource agregan un backend por vez, no $($newOnes -join ' y ')" }
+  if ($fromBase -and $newOnes.Count -gt 1) { throw (Get-BrokerMessage 'gen.base-one-backend' "$($newOnes -join ', ')") }
   $installed = if ($FromSource) { Join-Path $FromSource 'backends' } else { Join-Path $roots.Install 'backends' }
   if ($replacing) {
     # The broker's own rule (`add_mode`): --replace changes a SERVING backend, which its .conf in backends\ marks.
     foreach ($n in $Replace, "$Replace.conf") {
-      if (-not (Test-Path -LiteralPath (Join-Path $installed $n))) { throw "el backend $Replace no esta sirviendo (falta $n); un reemplazo cambia uno que sirve" }
+      if (-not (Test-Path -LiteralPath (Join-Path $installed $n))) { throw (Get-BrokerMessage 'gen.replace-not-serving' "$Replace" "$n") }
     }
   } else {
     $adding = if ($Probe) { $BrokerProbeBackend } elseif ($SshAgent) { $sshPins.Backend } elseif ($ApiKey) { $apiPins.Backend } elseif ($NodeProgram) { $nodePins.Backend } elseif ($Handout) { $hoPins.Backend } else { $pyPins.Backend }
     foreach ($n in $adding, "$adding.conf") {
-      if (Test-Path -LiteralPath (Join-Path $installed $n)) { throw "el backend $adding ya esta instalado ($n)" }
+      if (Test-Path -LiteralPath (Join-Path $installed $n)) { throw (Get-BrokerMessage 'gen.backend-installed' "$adding" "$n") }
     }
   }
   [void][IO.Directory]::CreateDirectory($Out)
   $rc = & (Join-Path ([Environment]::SystemDirectory) 'robocopy.exe') $installed (Join-Path $Out 'backends') /E /COPY:D /XJ /R:0 /W:0 /NJH /NJS /NDL /NFL /NP
-  if ($LASTEXITCODE -ge 8) { throw "robocopy del arbol instalado salio con $LASTEXITCODE" }
+  if ($LASTEXITCODE -ge 8) { throw (Get-BrokerMessage 'gen.robocopy-installed' "$LASTEXITCODE") }
   # The copy of a previous source is judged here, before the new backend writes anything into backends\: these bytes,
   # not the previous folder, are what the next steps read.
   if ($FromSource) {
     $baseRefusals = @(Get-BrokerCopyBaseRefusals $Out $basePins)
     if ($baseRefusals.Count) {
       $baseRefusals | ForEach-Object { "  $_" }
-      throw "la copia de backends\ de $FromSource no es la base firmada ($FromSourceSha256); no se armo nada instalable"
+      throw (Get-BrokerMessage 'gen.base-copy-refused' "$FromSource" "$FromSourceSha256")
     }
   }
   # The top-level backend files this run COPIED, enumerated from the install tree (never from the source): the check
@@ -223,7 +223,7 @@ if ($copyInstalled) {
 } else {
   $stageLog = & $broker stage $Out --backend $BrokerProgramBackend --python $PythonNupkg --python-sha256 $BrokerPythonSha256 `
     --lock (Join-Path $Repo 'backends\google-workspace.lock.txt') --modules (Join-Path $Repo 'backends\google-workspace') 2>&1
-  if ($LASTEXITCODE -ne 0) { $stageLog | Select-Object -Last 20; throw "broker stage salio con $LASTEXITCODE" }
+  if ($LASTEXITCODE -ne 0) { $stageLog | Select-Object -Last 20; throw (Get-BrokerMessage 'gen.stage-failed' "$LASTEXITCODE") }
   foreach ($b in $BrokerAmbits.Keys) {
     [IO.File]::WriteAllText((Join-Path $Out "backends\$b.conf"), (New-BrokerBackendConf $b $roots), $utf8)
   }
@@ -252,7 +252,7 @@ if ($PythonProgram) {
       '--python-sha256', $BrokerPythonSha256, '--lock', $w.Lock, '--modules', $w.Modules)
     if ($null -ne $pyPins.Wheels) { $stageArgs += '--wheels', (Resolve-BrokerProfileFile $pyPins.Wheels) }
     $pythonStage = & $broker @stageArgs 2>&1 | ForEach-Object { "$_" }
-    if ($LASTEXITCODE -ne 0) { $pythonStage | Select-Object -Last 20; throw "broker stage ($($pyPins.Backend)) salio con $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { $pythonStage | Select-Object -Last 20; throw (Get-BrokerMessage 'gen.stage-program-failed' "$($pyPins.Backend)" "$LASTEXITCODE") }
     $tree = Join-Path $Out "backends\$($pyPins.Backend)"
     Move-Item -LiteralPath (Join-Path $work "stage\backends\$($pyPins.Backend)") -Destination $tree
     foreach ($name in $pyInputs.Files.Keys) { [IO.File]::WriteAllBytes((Join-Path $tree $name), [byte[]]$pyInputs.Files[$name]) }
@@ -261,13 +261,13 @@ if ($PythonProgram) {
       $c = $pyPins.Clone
       $gitArgs = Get-BrokerCloneGitArgs (Resolve-BrokerProfileFile $c.Repo)
       $commit = (git @gitArgs rev-parse --verify "$($c.Commit)^{commit}").Trim()
-      if ($LASTEXITCODE -ne 0 -or $commit -ne $c.Commit) { throw "el clone no tiene el commit $($c.Commit)" }
+      if ($LASTEXITCODE -ne 0 -or $commit -ne $c.Commit) { throw (Get-BrokerMessage 'gen.clone-commit-missing' "$($c.Commit)") }
       $zip = Join-Path $work 'clone.zip'
       git @gitArgs archive --format=zip "--output=$zip" $c.Commit -- @($c.Paths)
-      if ($LASTEXITCODE -ne 0) { throw "git archive salio con $LASTEXITCODE" }
+      if ($LASTEXITCODE -ne 0) { throw (Get-BrokerMessage 'gen.archive-failed' "$LASTEXITCODE") }
       $cloneDir = Join-Path $tree $c.Folder
       Expand-Archive -LiteralPath $zip -DestinationPath $cloneDir
-      foreach ($p in $c.Paths) { if (-not (Test-Path -LiteralPath (Join-Path $cloneDir $p))) { throw "el clone archivado no trae $p" } }
+      foreach ($p in $c.Paths) { if (-not (Test-Path -LiteralPath (Join-Path $cloneDir $p))) { throw (Get-BrokerMessage 'gen.clone-path-missing' "$p") } }
     }
   } finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
@@ -297,12 +297,12 @@ if ($replacing) {
   $sha = { param([byte[]]$b) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)) }
   $oldConf = [IO.File]::ReadAllBytes($confPath)
   $newConf = $utf8.GetBytes((New-BrokerPythonProgramConf (Get-BrokerPythonProgramTable $Replace) $roots))
-  if ([Linq.Enumerable]::SequenceEqual($oldConf, $newConf)) { throw "$Replace.conf generado es igual al que sirve; no hay nada que reemplazar" }
+  if ([Linq.Enumerable]::SequenceEqual($oldConf, $newConf)) { throw (Get-BrokerMessage 'gen.replace-same' "$Replace") }
   [IO.File]::WriteAllBytes($confPath, $newConf)
   $replaceLines = @(
-    "REEMPLAZO de $Replace (broker backend add --replace): backends\ copiado del arbol instalado, solo $Replace.conf regenerado"
-    "  $Replace.conf que sirve:  $(& $sha $oldConf)"
-    "  $Replace.conf nuevo:      $(& $sha $newConf)"
+    (Get-BrokerMessage 'gen.replace-header' "$Replace" "$Replace")
+    (Get-BrokerMessage 'gen.replace-old' "$Replace" "$(& $sha $oldConf)")
+    (Get-BrokerMessage 'gen.replace-new' "$Replace" "$(& $sha $newConf)")
   )
 }
 if (-not $copyInstalled) {
@@ -310,19 +310,19 @@ if (-not $copyInstalled) {
 }
 
 $printed = & $broker manifest $Out 2>&1
-if ($LASTEXITCODE -ne 0) { $printed; throw "broker manifest salio con $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { $printed; throw (Get-BrokerMessage 'gen.manifest-failed' "$LASTEXITCODE") }
 
 $r = Test-BrokerInstallSource $Out $roots -Copied $copied -CopiedPins $basePins
 if ($r.Refusals.Count) {
   Remove-Item -LiteralPath (Join-Path $Out 'SHA256SUMS') -Force
   Show-Result $r $Out
-  throw 'la fuente cruza ambitos; SHA256SUMS borrado, no se puede instalar'
+  throw (Get-BrokerMessage 'gen.ambit-refused')
 }
 $load = Test-BrokerSourceLoad $Out $broker $roots
 if (-not $load.Ok) {
   Remove-Item -LiteralPath (Join-Path $Out 'SHA256SUMS') -Force
   $load.Lines
-  throw 'la carga del broker sobre esta fuente no es la esperada; SHA256SUMS borrado'
+  throw (Get-BrokerMessage 'gen.load-refused')
 }
 $packageLines = @()
 if ($Packages) {
@@ -331,7 +331,7 @@ if ($Packages) {
   $listLines = @()
   foreach ($b in $Packages) {
     $conf = Join-Path $Out "backends\$b.conf"
-    if (-not (Test-Path -LiteralPath $conf -PathType Leaf)) { throw "paquete ${b}: la fuente no tiene backends\$b.conf" }
+    if (-not (Test-Path -LiteralPath $conf -PathType Leaf)) { throw (Get-BrokerMessage 'gen.package-no-conf' "${b}" "$b") }
     $pkgBackends = Join-Path $Out "packages\$b\backends"
     [void][IO.Directory]::CreateDirectory($pkgBackends)
     foreach ($rel in "$b.conf", "$b.json", $b) {
@@ -339,7 +339,7 @@ if ($Packages) {
       if (Test-Path -LiteralPath $from) { Move-Item -LiteralPath $from -Destination (Join-Path $pkgBackends $rel) }
     }
     $printedPkg = & $broker manifest (Join-Path $Out "packages\$b") --package $b 2>&1
-    if ($LASTEXITCODE -ne 0) { $printedPkg; throw "broker manifest --package $b salio con $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { $printedPkg; throw (Get-BrokerMessage 'gen.package-manifest-failed' "$b" "$LASTEXITCODE") }
     $pkgSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes((Join-Path $Out "packages\$b\SHA256SUMS")))).ToLowerInvariant()
     $listLines += "$pkgSha  $b"
   }
@@ -349,73 +349,74 @@ if ($Packages) {
   [IO.File]::WriteAllText((Join-Path $Out 'packages\PACKAGES.txt'), (($listLines + '') -join "`n"), $utf8)
   [IO.File]::WriteAllText((Join-Path $Out 'reviewed-packages.txt'), (($listLines + '') -join "`n"), $utf8)
   $printed = & $broker manifest $Out 2>&1
-  if ($LASTEXITCODE -ne 0) { $printed; throw "broker manifest (nucleo) salio con $LASTEXITCODE" }
+  if ($LASTEXITCODE -ne 0) { $printed; throw (Get-BrokerMessage 'gen.core-manifest-failed' "$LASTEXITCODE") }
   $r = Test-BrokerInstallSource $Out $roots -Copied $copied -Packaged $Packages
   if ($r.Refusals.Count) {
     Remove-Item -LiteralPath (Join-Path $Out 'SHA256SUMS') -Force
     Show-Result $r $Out
-    throw 'el nucleo sin sus paquetes cruza ambitos; SHA256SUMS borrado'
+    throw (Get-BrokerMessage 'gen.core-ambit-refused')
   }
   $load = Test-BrokerSourceLoad $Out $broker $roots
   if (-not $load.Ok) {
     Remove-Item -LiteralPath (Join-Path $Out 'SHA256SUMS') -Force
     $load.Lines
-    throw 'la carga del broker sobre el nucleo sin sus paquetes no es la esperada; SHA256SUMS borrado'
+    throw (Get-BrokerMessage 'gen.core-load-refused')
   }
-  $packageLines = @('', 'PAQUETES OPCIONALES (ibb-setup --add; la cuenta se juzgo sobre el nucleo y todos juntos):') + ($listLines | ForEach-Object { "  $_" })
+  $packageLines = @('', (Get-BrokerMessage 'report.packages')) + ($listLines | ForEach-Object { "  $_" })
 }
 $hash = { param($p) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($p))) }
 $report = @(
   if ($replacing) {
-    "Fuente de REEMPLAZO del broker, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'); el repo ($Repo en $head) no aporta bytes a esta fuente"
-    "broker.exe (la herramienta firmada; su copia elevada debe hashear igual): $(& $hash $broker)"
-    "relay.exe (el instalado; add no lo toca): $(& $hash $relay)"
+    (Get-BrokerMessage 'report.replace-header' "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')" "$Repo" "$head")
+    (Get-BrokerMessage 'report.replace-broker' "$(& $hash $broker)")
+    (Get-BrokerMessage 'report.replace-relay' "$(& $hash $relay)")
   } else {
-    "Fuente de instalacion del broker, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'), repo $Repo en $head"
-    "broker.exe (el instalador; su copia elevada debe hashear igual): $(& $hash $broker)"
+    (Get-BrokerMessage 'report.header' "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')" "$Repo" "$head")
+    (Get-BrokerMessage 'report.broker' "$(& $hash $broker)")
     "relay.exe: $(& $hash $relay)"
   }
-  if ($handoutExe) { "handout.exe (backend add lo coloca junto al relay si la instalacion no tiene uno): $(& $hash $handoutExe)" }
+  if ($handoutExe) { (Get-BrokerMessage 'report.handout' "$(& $hash $handoutExe)") }
   if ($FromSource) {
-    "BASE: los demas backends se copiaron de $FromSource, cuyo SHA256SUMS hashea $($FromSourceSha256.ToUpperInvariant()) (la fuente anterior de la cadena, firmada);"
-    "  la copia se juzgo archivo por archivo contra esos $($basePins.Count) pines. Esta fuente se instala solo despues de habilitar la anterior."
+    (Get-BrokerMessage 'report.base' "$FromSource" "$($FromSourceSha256.ToUpperInvariant())")
+    (Get-BrokerMessage 'report.base-judged' "$($basePins.Count)")
   }
   ''
   Show-Result $r $Out
   ''
-  'CARGA DEL BROKER (--check-config sobre una raiz de prueba, sin elevar): la esperada'
+  (Get-BrokerMessage 'report.load')
   $load.Lines | ForEach-Object { "  $_" }
   if ($Probe) {
     ''
-    "SONDA DEL BRAZO DE REVERSION: backend '$BrokerProbeBackend', nunca sirve. backend add la acepta"
-    "porque checked_source juzga solo los ARCHIVOS del manifiesto; la carga del servicio la rechaza porque config::load lista"
-    "la carpeta del programa desde el disco, carpetas incluidas, y ve la CARPETA pyvenv.cfg. Un corte que alinee esos dos"
-    'chequeos necesita una falla nueva para la sonda.'
+    (Get-BrokerMessage 'report.probe-1' "$BrokerProbeBackend")
+    (Get-BrokerMessage 'report.probe-2')
+    (Get-BrokerMessage 'report.probe-3')
+    (Get-BrokerMessage 'report.probe-4')
   }
   if ($replacing) { ''; $replaceLines }
   $packageLines
   if ($PythonProgram) {
     ''
-    "PROGRAMA PYTHON $($pyPins.Backend): python -I -m $($pyPins.Module), lock $($pyPins.Lock.Sha256)$(if ($null -ne $pyPins.Clone) { ", clone en $($pyPins.Clone.Commit), rutas $($pyPins.Clone.Paths -join ', ')" })"
+    $cloneNote = if ($null -ne $pyPins.Clone) { Get-BrokerMessage 'report.python-clone' "$($pyPins.Clone.Commit)" "$($pyPins.Clone.Paths -join ', ')" } else { '' }
+    Get-BrokerMessage 'report.python' "$($pyPins.Backend)" "$($pyPins.Module)" "$($pyPins.Lock.Sha256)" "$cloneNote"
     foreach ($p in @($pyPins.Modules) + @($pyPins.Files)) { "  $($p.As) $($p.Sha256)" }
     $pythonStage | ForEach-Object { "  $_" }
   }
   if ($SshAgent) {
     ''
-    "BACKEND SSH-AGENT: $($sshPins.Backend).conf generado desde su tabla del perfil; claves y claves de host:"
-    foreach ($k in $sshPins.Keys) { "  key $($k.Fingerprint) $($k.Comment), guardada como $($k.Store)" }
-    foreach ($k in $sshPins.GeneratedKeys) { "  generated-key $($k.Comment), guardada como $($k.Store); el servicio la genera al arrancar" }
+    (Get-BrokerMessage 'report.ssh' "$($sshPins.Backend)")
+    foreach ($k in $sshPins.Keys) { (Get-BrokerMessage 'report.ssh-key' "$($k.Fingerprint)" "$($k.Comment)" "$($k.Store)") }
+    foreach ($k in $sshPins.GeneratedKeys) { (Get-BrokerMessage 'report.ssh-generated' "$($k.Comment)" "$($k.Store)") }
     foreach ($h in $sshPins.HostKeys) { "  host-key $($h.Type) $($h.Fingerprint)" }
   }
   if ($NodeProgram) {
     ''
-    "PROGRAMA NODE $($nodePins.Backend): zip $($nodePins.Node.ZipSha256), node.exe $($nodePins.Node.ExeSha256)"
-    "  app: $nodePackages paquetes de los tarballs del lock $($nodePins.Lock.Sha256) (package.json $($nodePins.PackageJson.Sha256)), cada uno con su sha512"
+    (Get-BrokerMessage 'report.node' "$($nodePins.Backend)" "$($nodePins.Node.ZipSha256)" "$($nodePins.Node.ExeSha256)")
+    (Get-BrokerMessage 'report.node-app' "$nodePackages" "$($nodePins.Lock.Sha256)" "$($nodePins.PackageJson.Sha256)")
   }
   if ($ApiKey) {
     ''
-    "BACKEND DE UNA CLAVE $($apiPins.Backend): $($apiPins.Program) $($apiPins.ProgramSha256), clave $($apiPins.SecretEnv) desde $($apiPins.SecretStore)"
-    "  revisado para hablar solo con $($apiPins.ReviewedHost); el broker no impone ese host, lo impone el programa revisado"
+    (Get-BrokerMessage 'report.apikey' "$($apiPins.Backend)" "$($apiPins.Program)" "$($apiPins.ProgramSha256)" "$($apiPins.SecretEnv)" "$($apiPins.SecretStore)")
+    (Get-BrokerMessage 'report.apikey-host' "$($apiPins.ReviewedHost)")
   }
 ) -join "`n"
 [IO.File]::WriteAllText((Join-Path $Out 'install-source-report.txt'), $report + "`n", $utf8)
