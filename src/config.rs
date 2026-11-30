@@ -38,10 +38,18 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::policy::Policy;
 
-/// Environment variables the broker sets for every backend from the service's own profile; a backend
-/// configuration cannot set them.
-pub const BUILT_ENV: &[&str] =
-    &["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"];
+/// Environment variables the broker sets for every backend; a backend configuration cannot set them. All but the
+/// last three (`TEMP_ENV`) come from the service's own profile.
+pub const BUILT_ENV: &[&str] = &[
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+    "TMPDIR",
+];
+
+/// The tail of `BUILT_ENV` that names a temporary folder. Each backend's is its own data folder, never the service
+/// profile's `Temp`, which every backend would share: a file a program writes there and moves into its own folder only
+/// once complete would otherwise sit outside that folder, where another backend can reach it, whenever the program
+/// dies in between. `TMPDIR` is set too because Python's `tempfile` prefers it to the other two.
+pub const TEMP_ENV: &[&str] = &["TEMP", "TMP", "TMPDIR"];
 
 pub const DEFAULT_MAX_SESSIONS: usize = 4;
 pub const MAX_MAX_SESSIONS: usize = 64;
@@ -809,7 +817,13 @@ mod tests {
         assert!(backend(&format!("{p}env = Path=C:\\Users")).is_err());
         assert!(backend(&format!("{p}env = home=x")).is_err());
         assert!(backend(&format!("{p}secret = TEMP")).is_err());
+        assert!(backend(&format!("{p}env = TMPDIR=C:\\Users\\Public")).is_err());
         assert!(backend(&format!("{p}env = A=1\nsecret = a")).is_err());
+    }
+
+    #[test]
+    fn the_temporary_folder_variables_end_the_built_environment() {
+        assert!(BUILT_ENV.ends_with(TEMP_ENV));
     }
 
     #[test]

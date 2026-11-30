@@ -1026,7 +1026,7 @@ $BrokerHandoutFields = @('Backend', 'SecretStore', 'Env', 'ArmCeilingMinutes')
 # `arm::DEFAULT_CEILING_MINUTES`, the ceiling an install whose `broker.conf` names none runs.
 $BrokerHandoutMaxCeiling = 120
 # `config::BUILT_ENV`: the variables the broker builds for every program it starts, which no conf may set.
-$BrokerBuiltEnv = @('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'PATH', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP')
+$BrokerBuiltEnv = @('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'PATH', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR')
 
 # The entry of one hand-out of the profile, by its name. Throws when the profile has no such hand-out.
 function Get-BrokerHandoutTable([string]$Backend) {

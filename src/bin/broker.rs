@@ -437,7 +437,8 @@ fn start(stop: HANDLE) -> Result<Running, String> {
     let system = sid_from_string(SYSTEM_SID)?;
 
     let names: Vec<&str> = configs.iter().map(|(name, _)| name.as_str()).collect();
-    let (logs_dir, secrets_dir) = verify_state_tree(&state_dir()?, &own, &names)?;
+    let state = state_dir()?;
+    let (logs_dir, secrets_dir) = verify_state_tree(&state, &own, &names)?;
     let log = Arc::new(Log::new(logs_dir));
     log.lifecycle(&format!("starting as {} from {}", service_account(), root.display()));
     ingest_secrets(&secrets_dir, &log)?;
@@ -493,9 +494,10 @@ fn start(stop: HANDLE) -> Result<Running, String> {
         let pairs: Vec<(&Secret, &str)> = loaded.iter().map(|(s, v)| (*s, v.as_str())).collect();
         let values = withheld_values(&pairs).map_err(|e| format!("backend {name}: {e}"))?;
         // The read environment, and for a backend that can be armed the write one, which differs only in the
-        // `armed-env` variable.
+        // `armed-env` variable. Its temporary folder is its own data folder, checked by `verify_state_tree` above.
+        let own_env = backend_environment(&base_env, &install::data_dir(&state, &name));
         let build = |entries: &[(String, String)]| {
-            let mut env = base_env.clone();
+            let mut env = own_env.clone();
             env.extend(entries.iter().cloned());
             env.extend(loaded.iter().map(|(s, v)| (s.var.clone(), v.clone())));
             env
@@ -999,17 +1001,15 @@ impl Drop for Job {
     }
 }
 
-/// The environment every backend starts from (`config::BUILT_ENV`): the system's own directories and this service
-/// account's profile, never anything inherited from a caller. Returns it with the profile directory, which is also
-/// the backends' working directory.
+/// The part of the environment every backend starts from that is the same for all of them (`config::BUILT_ENV` less
+/// `config::TEMP_ENV`): the system's own directories and this service account's profile, never anything inherited
+/// from a caller. Returns it with the profile directory, which is also the backends' working directory.
 fn built_environment() -> Result<(Vec<(String, String)>, PathBuf), String> {
     let windows = system_path(GetSystemWindowsDirectoryW)?;
     let system = system_path(GetSystemDirectoryW)?;
     let profile = known_folder(&FOLDERID_Profile)?;
     let local = known_folder(&FOLDERID_LocalAppData)?;
     let roaming = known_folder(&FOLDERID_RoamingAppData)?;
-    let temp = local.join("Temp");
-    fs::create_dir_all(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let env = vec![
         ("SYSTEMROOT".to_string(), windows.clone()),
@@ -1020,11 +1020,18 @@ fn built_environment() -> Result<(Vec<(String, String)>, PathBuf), String> {
         ("HOME".to_string(), s(&profile)),
         ("APPDATA".to_string(), s(&roaming)),
         ("LOCALAPPDATA".to_string(), s(&local)),
-        ("TEMP".to_string(), s(&temp)),
-        ("TMP".to_string(), s(&temp)),
     ];
-    debug_assert!(env.iter().map(|(k, _)| k.as_str()).eq(config::BUILT_ENV.iter().copied()));
     Ok((env, profile))
+}
+
+/// One backend's whole built environment (`config::BUILT_ENV`): the shared part and, for every `config::TEMP_ENV`
+/// variable, `temp`, the backend's own data folder (`install::data_dir`), which the service verified at start.
+fn backend_environment(shared: &[(String, String)], temp: &Path) -> Vec<(String, String)> {
+    let temp = temp.to_string_lossy().into_owned();
+    let mut env = shared.to_vec();
+    env.extend(config::TEMP_ENV.iter().map(|k| (k.to_string(), temp.clone())));
+    debug_assert!(env.iter().map(|(k, _)| k.as_str()).eq(config::BUILT_ENV.iter().copied()));
+    env
 }
 
 /// The two entries of the built environment a contained backend receives: `LOCALAPPDATA`, without which
@@ -2399,6 +2406,23 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
+
+    #[test]
+    fn each_backend_gets_its_own_data_folder_as_every_temporary_folder() {
+        let (shared, _) = built_environment().unwrap();
+        let state = Path::new(r"C:\ProgramData\identity-boundary-broker");
+        let a = backend_environment(&shared, &install::data_dir(state, "example-gw-a"));
+        let b = backend_environment(&shared, &install::data_dir(state, "example-gw-b"));
+        for env in [&a, &b] {
+            assert!(env.iter().map(|(k, _)| k.as_str()).eq(config::BUILT_ENV.iter().copied()));
+            assert!(env.starts_with(&shared));
+        }
+        let temps = |env: &[(String, String)]| -> Vec<String> {
+            config::TEMP_ENV.iter().map(|k| env.iter().find(|(n, _)| n == k).unwrap().1.clone()).collect()
+        };
+        assert_eq!(temps(&a), vec![r"C:\ProgramData\identity-boundary-broker\data\example-gw-a"; 3]);
+        assert_eq!(temps(&b), vec![r"C:\ProgramData\identity-boundary-broker\data\example-gw-b"; 3]);
+    }
 
     /// Opens `path` exactly as the relay does, and returns the error code if the open is refused.
     fn open_as_relay(path: &str) -> Result<(), u32> {
