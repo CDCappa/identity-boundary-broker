@@ -1362,24 +1362,33 @@ function Test-BrokerSourceLoad([string]$Source, [string]$BrokerExe, $Roots = (Ge
   [pscustomobject]@{ Ok = ($expected -and $base.ExitCode -eq 0); Lines = $lines }
 }
 
-# The pins of a previous source that a new one is built on (`-FromSource`): its `SHA256SUMS` is read ONCE, must hash to
-# the digest the signer approved, and its `backends\` lines become the pins, relative path -> SHA-256. The folder itself
-# is never trusted: it is agent-writable, so the COPY is what gets judged against these pins (Get-BrokerCopyBaseRefusals).
-function Read-BrokerSourceBasePins([string]$Base, [string]$Sha256) {
+# The signed manifest of a source, split in two pin sets (relative path -> SHA-256): `Backends`, its `backends\` lines,
+# and `Root`, every other line (the files at the source's root, such as relay.exe). `SHA256SUMS` is read ONCE and must
+# hash to the digest the signer approved, so both sets come from the same signed bytes; reading the folder a second time
+# could meet a different manifest, since the folder is agent-writable.
+function Read-BrokerSourceManifestPins([string]$Base, [string]$Sha256) {
   $manifestPath = Join-Path $Base 'SHA256SUMS'
   if (-not [IO.File]::Exists($manifestPath)) { throw (Get-BrokerMessage 'base.no-manifest' "$Base") }
   $mbytes = [IO.File]::ReadAllBytes($manifestPath)
   $msha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($mbytes))
   if ($msha -ne $Sha256.ToUpperInvariant()) { throw (Get-BrokerMessage 'base.manifest-digest' "$msha" "$($Sha256.ToUpperInvariant())") }
-  $pins = @{}
+  $pins = @{}; $root = @{}
   foreach ($line in ((ConvertFrom-StrictUtf8 $mbytes 'SHA256SUMS') -split "`r?`n")) {
     if ($line.Trim() -eq '') { continue }
     if ($line.IndexOf('  ') -ne 64) { throw (Get-BrokerMessage 'base.manifest-line' "$line") }
     $rel = $line.Substring(66).TrimEnd().Replace('/', '\')
     if ($rel -like 'backends\*') { $pins[$rel] = $line.Substring(0, 64).ToUpperInvariant() }
+    else { $root[$rel] = $line.Substring(0, 64).ToUpperInvariant() }
   }
   if ($pins.Count -eq 0) { throw (Get-BrokerMessage 'base.no-backends') }
-  $pins
+  [pscustomobject]@{ Backends = $pins; Root = $root }
+}
+
+# The pins of a previous source that a new one is built on (`-FromSource`): the `backends\` half of its signed manifest.
+# The folder itself is never trusted: it is agent-writable, so the COPY is what gets judged against these pins
+# (Get-BrokerCopyBaseRefusals).
+function Read-BrokerSourceBasePins([string]$Base, [string]$Sha256) {
+  (Read-BrokerSourceManifestPins $Base $Sha256).Backends
 }
 
 # Judges a COPIED `backends\` tree against a base's pins: the same set of files, no more and no fewer, each at its pin,
@@ -1436,8 +1445,12 @@ function Compare-BrokerPinSets([hashtable]$Want, [hashtable]$Have, [string]$Want
 # on the signed values only. Each link is @{ Source; Sha256; Backend }: its SHA256SUMS must hash to Sha256, and the trio
 # it adds is the one its DECLARED backend names (`<b>`, `<b>.conf`, `<b>.json`), never inferred from which files are
 # new. Link 1's other backends must equal the install tree under -InstallRoot, re-hashed now; link k+1's must equal link
-# k's whole `backends\`. Returns @{ Lines; Refusals; InstallCount; InstallDigest }: the install's digest is the SHA-256
-# of its sorted `hash  path` lines, so two runs of the check compare in one value.
+# k's whole `backends\`. From link 2 on, every ROOT file of link k (a manifest line outside `backends\`, such as
+# relay.exe or handout.exe) must be in link k+1 at the same digest: a link that drops or changes one is refused, because
+# the backend comparison never sees the root and such a link would pass it. A root file a link ADDS is allowed and named
+# in the lines, since a later link may carry a client the earlier ones lacked. Returns @{ Lines; Refusals; InstallCount;
+# InstallDigest }: the install's digest is the SHA-256 of its sorted `hash  path` lines, so two runs of the check compare
+# in one value.
 function Test-BrokerSourceChain([string]$InstallRoot, [object[]]$Links) {
   $lines = [Collections.Generic.List[string]]::new(); $refusals = [Collections.Generic.List[string]]::new()
   $tree = Get-BrokerTreePins $InstallRoot
@@ -1445,11 +1458,23 @@ function Test-BrokerSourceChain([string]$InstallRoot, [object[]]$Links) {
   $sorted = ($tree.Pins.Keys | Sort-Object | ForEach-Object { "$($tree.Pins[$_])  $_" }) -join "`n"
   $installDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sorted)))
   $lines.Add((Get-BrokerMessage 'chain.installed' "$InstallRoot" "$($tree.Pins.Count)" "$installDigest"))
-  $previous = $tree.Pins; $previousLabel = (Get-BrokerMessage 'chain.label-installed')
+  $previous = $tree.Pins; $previousLabel = (Get-BrokerMessage 'chain.label-installed'); $previousRoot = $null
   for ($i = 0; $i -lt $Links.Count; $i++) {
     $l = $Links[$i]; $n = $i + 1
     if ("$($l.Backend)" -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z') { $refusals.Add((Get-BrokerMessage 'chain.link-backend-invalid' "${n}" "$($l.Backend)")); break }
-    try { $pins = Read-BrokerSourceBasePins $l.Source $l.Sha256 } catch { $refusals.Add((Get-BrokerMessage 'chain.link-refusal' "${n}" "$_")); break }
+    try { $manifest = Read-BrokerSourceManifestPins $l.Source $l.Sha256 } catch { $refusals.Add((Get-BrokerMessage 'chain.link-refusal' "${n}" "$_")); break }
+    $pins = $manifest.Backends
+    if ($null -ne $previousRoot) {
+      # Both sets are PowerShell hashtables, so a root path compares without regard to case, as the broker compares paths.
+      foreach ($k in ($previousRoot.Keys | Sort-Object)) {
+        if (-not $manifest.Root.ContainsKey($k)) { $refusals.Add((Get-BrokerMessage 'chain.root-dropped' "${n}" "$k" "$($n - 1)" "$($previousRoot[$k])")) }
+        elseif ($manifest.Root[$k] -ne $previousRoot[$k]) { $refusals.Add((Get-BrokerMessage 'chain.root-differs' "${n}" "$k" "$($manifest.Root[$k])" "$($n - 1)" "$($previousRoot[$k])")) }
+      }
+      foreach ($k in ($manifest.Root.Keys | Sort-Object)) {
+        if (-not $previousRoot.ContainsKey($k)) { $lines.Add((Get-BrokerMessage 'chain.root-added' "${n}" "$k" "$($manifest.Root[$k])")) }
+      }
+    }
+    $previousRoot = $manifest.Root
     $trio = @{}; $others = @{}
     foreach ($k in $pins.Keys) {
       $inTrio = (Test-SamePath $k "backends\$($l.Backend).conf") -or (Test-SamePath $k "backends\$($l.Backend).json") -or

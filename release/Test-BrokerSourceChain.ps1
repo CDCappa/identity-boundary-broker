@@ -1,7 +1,8 @@
 # Test-BrokerSourceChain.ps1
 # surface: none checker - judges a CHAIN of install sources for successive `broker backend add` calls against the live
 # install, NON-elevated and read-only, the same comparison `others_match_installed` makes at each add, run on the
-# manifest digests a signer approved (library `Test-BrokerSourceChain`).
+# manifest digests a signer approved (library `Test-BrokerSourceChain`). From the second link on it also requires every
+# root file of the link before (relay.exe, handout.exe) at the same digest, which that comparison never sees.
 #
 # Run it twice: once before the chain is signed, and once right before the elevated session that adds it. Each run
 # prints its time and the install tree's digest, so the two runs compare in one value; when the second differs from the

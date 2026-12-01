@@ -729,6 +729,25 @@ Assert-Chain 'chain-link-over-another-tree'   @($goodChain[0], [pscustomobject]@
 Assert-Chain 'chain-declared-backend-absent'  @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'z' }) 'does not pin backends\z.conf'
 # The declaration decides the trio: declaring `a` for link 1 leaves b's files among the others, which the install lacks.
 Assert-Chain 'chain-trio-by-declaration'       @([pscustomobject]@{ Source = $l1; Sha256 = $l1Sha; Backend = 'a' }) 'backends\b.conf: is in the other backends of link 1 and not in the installed tree'
+# The root files: the backend comparison never sees them, so each case below passes it and only the root rule decides.
+# A link that drops a root file of the link before (a client the earlier links carried) is refused.
+$l1hFiles = [ordered]@{ 'relay.exe' = 'r'; 'handout.exe' = 'h'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\b\y.txt' = 'y' }
+$l1h = Join-Path $chainRoot 'link-1-handout'; $l1hSha = New-ChainTree $l1h $l1hFiles -WithManifest
+$l1hLink = [pscustomobject]@{ Source = $l1h; Sha256 = $l1hSha; Backend = 'b' }
+Assert-Chain 'chain-root-file-dropped'        @($l1hLink, $goodChain[1]) 'link 2: handout.exe: is at the root of link 1 at'
+# A link whose root file has another digest is refused.
+$l2rFiles = [ordered]@{} + $l2Files; $l2rFiles['relay.exe'] = 'R'
+$l2r = Join-Path $chainRoot 'link-2-relay'; $l2rSha = New-ChainTree $l2r $l2rFiles -WithManifest
+Assert-Chain 'chain-root-file-changed'        @($goodChain[0], [pscustomobject]@{ Source = $l2r; Sha256 = $l2rSha; Backend = 'c' }) 'link 2: relay.exe: is'
+# A link that ADDS a root file fits, and the addition is named in the lines.
+$l2hFiles = [ordered]@{} + $l2Files; $l2hFiles['handout.exe'] = 'h'
+$l2h = Join-Path $chainRoot 'link-2-handout'; $l2hSha = New-ChainTree $l2h $l2hFiles -WithManifest
+$r = Test-BrokerSourceChain $inst @($goodChain[0], [pscustomobject]@{ Source = $l2h; Sha256 = $l2hSha; Backend = 'c' })
+$added = @($r.Lines | Where-Object { $_ -like 'link 2: adds handout.exe at its root*' })
+Write-ChainCell 'chain-root-file-added-fits' ($r.Refusals.Count -eq 0 -and $added.Count -eq 1) $(if ($r.Refusals.Count) { $r.Refusals -join ' | ' } else { "$added" })
+# The same root file in every link is the control: no root line, no refusal.
+$r = Test-BrokerSourceChain $inst $goodChain
+Write-ChainCell 'chain-root-files-kept-name-nothing' ($r.Refusals.Count -eq 0 -and -not @($r.Lines | Where-Object { $_ -like '*at its root*' }).Count) "$($r.Lines.Count) lines"
 # The entry script over a chain file: the control exits 0, a changed install exits 1.
 $chainFile = Join-Path $chainRoot 'chain.txt'
 [IO.File]::WriteAllText($chainFile, "# prueba`n$l1Sha  b  $l1`n$l2Sha  c  $l2`n", $utf8)
