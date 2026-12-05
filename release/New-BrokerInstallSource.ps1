@@ -314,7 +314,9 @@ if ($replacing) {
     foreach ($name in $set.Keys) {
       $path = Join-Path $tree $name
       $new = [byte[]]$set[$name]
-      $old = if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllBytes($path) } else { [byte[]]@() }
+      # Assigned inside each branch: an `if` used as a value enumerates the array into object[].
+      [byte[]]$old = [byte[]]::new(0)
+      if (Test-Path -LiteralPath $path) { $old = [IO.File]::ReadAllBytes($path) }
       if (-not [Linq.Enumerable]::SequenceEqual($old, $new)) {
         [IO.File]::WriteAllBytes($path, $new)
         $fileLines.Add((Get-BrokerMessage 'gen.replace-file' "$Replace" "$name" "$(if ($old.Length) { & $sha $old } else { '-' })" "$(& $sha $new)"))
