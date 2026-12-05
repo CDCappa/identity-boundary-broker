@@ -5,7 +5,7 @@ programs you run never see those secrets. Only the MCP server the service starts
 
 Without the broker, an MCP server gets its API key or OAuth tokens from your environment or a file in your profile.
 Any program that runs as you can read those. With the broker, the secrets live in a folder that only administrators and
-the service itself can open. Claude Code talks to a small relay. The relay talks to the service over a named pipe. The
+the service itself can open. Claude Code connects to a small relay. The relay connects to the service over a named pipe. The
 service then starts the MCP server with its secrets. For SSH, the service itself answers the ssh-agent protocol. It
 signs only for the hosts pinned in its configuration.
 
@@ -17,7 +17,7 @@ signs only for the hosts pinned in its configuration.
 
 ## Install
 
-1. **Check the setup's hash first.** The release page publishes the SHA-256 of `ibb-setup.exe`. Get that value from
+1. **Check the setup's hash first.** The release page shows the SHA-256 of `ibb-setup.exe`. Get that value from
    the page, never from a file inside the zip. In PowerShell, run this command from the folder where you extracted the
    release:
 
@@ -66,7 +66,7 @@ The relay refuses to run from an elevated console. A session connects as your no
 ## Add an MCP server that takes an API key
 
 A release can carry MCP servers that need an API key. These servers form the reviewed list. Their code was reviewed for
-this release. You add each one separately, after the install. At the end of the install, the setup asks about each one.
+this release. You add each one separately, after the install. At the end of the install, the setup prompts you about each one.
 You can also add one later.
 
 1. In an administrator console, go to the extracted release folder and list what the release carries:
@@ -81,7 +81,7 @@ You can also add one later.
    .\ibb-setup.exe --add <name>
    ```
 
-   The setup checks the server's files against the hashes inside its own image, as the install does. Then it asks for
+   The setup checks the server's files against the hashes inside its own image, as the install does. Then it prompts for
    the key. Paste or type it and press Enter. The key does not appear on the screen. The setup also refuses to read the
    key from a pipe or a file.
 
@@ -125,7 +125,7 @@ an administrator adds it.
    ```
 
    The setup copies the package into an admin-only folder and checks every file against the digest you pasted. If any
-   file changed after the prepare step, the setup refuses the whole package. Then the setup asks for the key, as
+   file changed after the prepare step, the setup refuses the whole package. Then the setup prompts for the key, as
    `--add` does, and prints the `claude mcp add` line.
 
 The digest you paste guarantees that the administrator adds exactly the files that the prepare step checked.
@@ -178,8 +178,8 @@ appended, and it does not verify that signature. The digest you paste protects t
 ## Give a stored value to a program that must hold it
 
 Some programs need the value itself, for example a command-line tool that reads a token from its environment. For
-them the broker keeps the value in its store and hands it to one program at a time. A conf of `kind = handout` names
-the stored value and the one variable the program receives it in:
+them the broker keeps the value in its store and hands it to one program at a time. A conf of `kind = handout` holds
+the name of the stored value and the name of the one variable the program receives it in:
 
 ```
 kind = handout
@@ -202,11 +202,11 @@ handout.exe --name <conf name> -- <program> [<arg>...]
 - With `armed = yes`, the value is handed out only while an administrator keeps an arm open with
   `broker arm --handout <conf name> --minutes <m>`. The arm closes by itself after its minutes, which never exceed
   `arm-ceiling-minutes`.
-- A hand-out's `secret` cannot be a value that another backend uses. The service refuses to load a hand-out that names
-  an MCP backend's secret or an `ssh-agent` backend's key, because those values are built never to leave the service.
+- A hand-out's `secret` cannot be a value that another backend uses. The service refuses to load a hand-out whose `secret`
+  is an MCP backend's secret or an `ssh-agent` backend's key, because those values are built never to leave the service.
 - The service writes the requests to `logs\handout-<month>.log` in its state folder, a new file each month. Each line
   holds the time, the conf name, the client's process, the process that started it and its image, the program the
-  client said it would start, the arm's nonce, and the outcome. The value is never in it.
+  client reported it would start, the arm's nonce, and the outcome. The value is never in it.
 - A request that reaches the value gets a `requested` line before the value is sent. If that line cannot be written,
   the request is refused and nothing is sent. Every request then gets a line with `served` or the reason for the refusal.
 - `served` means the service sent the value to `handout.exe`. It does not mean the program started. `handout.exe` can
@@ -215,7 +215,8 @@ handout.exe --name <conf name> -- <program> [<arg>...]
 - A client has 5 seconds to send its whole request. A slower client is refused.
 
 Any process of the same user can read a running program's environment. So a value handed out this way is protected from
-other users and while no program holds it, but not from the user's other processes while the program runs.
+other users, and it is protected while no program holds it. It is not protected from the user's other processes while
+the program runs.
 
 ## Uninstall
 
@@ -236,6 +237,6 @@ folder is still in use. After a restart, run the same command again to delete th
 
 - The broker serves Google Workspace, but a release does not yet carry the OAuth client that lets you sign in with your
   own account.
-- The setup does not yet add a `kind = handout` conf. It enters through `broker backend add` from an install source.
+- The setup does not yet add a `kind = handout` conf. A conf of that kind is added with `broker backend add` from an install source.
 - The setup does not yet update or remove a server you added. A new version of a server outside the reviewed list
   cannot be added over the old one.
