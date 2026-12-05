@@ -235,6 +235,7 @@
   "gen.replace-old": "  {0}.conf serving:  {1}",
   "gen.replace-new": "  {0}.conf new:      {1}",
   "gen.replace-file": "  {0}\\{1}: serving {2}, new {3}",
+  "lock.line-unread": "the lock's line {0} is neither blank, a comment, an option nor a plain name==version pin, so it is refused unread: {1}",
   "gen.manifest-failed": "broker manifest exited with {0}",
   "gen.ambit-refused": "the source crosses ambits; SHA256SUMS deleted, it cannot be installed",
   "gen.load-refused": "the broker's load over this source is not the expected one; SHA256SUMS deleted",

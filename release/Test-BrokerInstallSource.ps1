@@ -1339,6 +1339,12 @@ $miss = @(Get-BrokerLockedPackagesNotInstalled $utf8.GetBytes("$lockText`nhttpx=
 Write-Cell 'replace-lock-package-added-refused' ($miss.Count -eq 1 -and $miss[0] -ceq 'httpx==0.28.1') "$($miss -join ', ')"
 $miss = @(Get-BrokerLockedPackagesNotInstalled $utf8.GetBytes($lockText) (Join-Path $scratch 'no-such-site-packages'))
 Write-Cell 'replace-lock-no-site-packages-refused' ($miss.Count -eq 3) "$($miss -join ', ')"
+# A line the check cannot read is refused, never skipped: a pin with extras, and one with an environment marker.
+$unread = 'the lock''s line 9 is neither blank'
+$msg = $null; try { $null = Get-BrokerLockedPackagesNotInstalled $utf8.GetBytes("$lockText`nmcp[cli]==2.2.0") $site } catch { $msg = $_.Exception.Message }
+Write-Cell 'replace-lock-extras-pin-refused' ($null -ne $msg -and $msg.StartsWith($unread) -and $msg.EndsWith('mcp[cli]==2.2.0')) "$msg"
+$msg = $null; try { $null = Get-BrokerLockedPackagesNotInstalled $utf8.GetBytes("$lockText`npywin32==312 ; sys_platform == 'win32'") $site } catch { $msg = $_.Exception.Message }
+Write-Cell 'replace-lock-marker-pin-refused' ($null -ne $msg -and $msg.StartsWith($unread)) "$msg"
 
 # Sabotaged copy: the version left out of the comparison. A moved version must then pass - else the arm above never
 # reached the version.
@@ -1350,6 +1356,17 @@ $miss = & { param($l, $lk, $s) . $l; @(Get-BrokerLockedPackagesNotInstalled $lk 
 $caught = $miss.Count -eq 0
 $n++; if (-not $caught) { $failed++ }
 '{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-lets-a-moved-version-through', $(if ($caught) { 'the moved version passed with the version comparison neutered' } else { $miss -join ', ' })
+
+# Sabotaged copy: an unread line skipped instead of refused. The extras pin must then pass - else the arm above never
+# reached the refusal.
+$needle = "if (-not `$m.Success) { throw (Get-BrokerMessage 'lock.line-unread' `"`$lineNo`" `"`$t`") }"
+if (-not $text.Contains($needle)) { Write-Output "CONTROL: the lock's unread-line refusal is not in $lib as expected"; Remove-Item -LiteralPath $scratch -Recurse -Force; exit 2 }
+$sabotaged = Join-Path $scratch 'BrokerInstallSource.sabotaged-lock-skip.ps1'
+[IO.File]::WriteAllText($sabotaged, $text.Replace($needle, 'if (-not $m.Success) { continue }'), $utf8)
+$miss = & { param($l, $lk, $s) . $l; @(Get-BrokerLockedPackagesNotInstalled $lk $s) } $sabotaged $utf8.GetBytes("$lockText`nmcp[cli]==2.2.0") $site
+$caught = $miss.Count -eq 0
+$n++; if (-not $caught) { $failed++ }
+'{0,-4} {1,-44} {2}' -f ($(if ($caught) { 'ok' } else { 'FAIL' })), 'sabotaged-skips-an-unread-lock-line', $(if ($caught) { 'the extras pin passed unread with the refusal neutered' } else { $miss -join ', ' })
 
 Remove-Item -LiteralPath $scratch -Recurse -Force
 "$($n - $failed)/$n as expected"
