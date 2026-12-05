@@ -56,8 +56,10 @@
 # `%LOCALAPPDATA%\<WorkFolder>`, the profile naming the folder; the source is written there too unless `-Out` names one.
 # `-Replace <backend>` builds the source for `broker backend add --replace`: the whole
 # installed `backends\` COPIED as `-FromInstalled` copies it, so every other backend is byte-equal to what serves, and
-# then ONLY `<backend>.conf` regenerated from the library. The program tree is never re-staged, so the trio that serves
-# and the trio that replaces it differ in that one file. A replace regenerates the conf of a Python program backend.
+# then `<backend>.conf` regenerated from the library and the entry's pinned Modules and Files placed over the copied
+# tree. The interpreter and its packages are never re-staged, so the trio that serves and the trio that replaces it
+# differ only in those files, and the entry's lock must still match the installed packages. A replace changes a Python
+# program backend.
 #
 #   pwsh -NoProfile -File <repo>\release\New-BrokerInstallSource.ps1 -ProfilePath <p> -ToolSha256 <h> -RelaySha256 <h> -Probe
 #   pwsh -NoProfile -File <repo>\release\New-BrokerInstallSource.ps1 -ProfilePath <p> -ToolSha256 <h> -Replace <backend>
@@ -293,17 +295,40 @@ if ($NodeProgram) {
 }
 $replaceLines = @()
 if ($replacing) {
+  # A replacement regenerates the .conf and places the entry's pinned Modules and Files over the copied tree, each read
+  # once and checked against its pin. The interpreter and its packages stay the installed ones, since a replacement
+  # never re-stages, so the entry's lock must still describe them: every package it pins must be installed at that
+  # version, or the replacement is refused and the change needs a full add. The clone folder, when the entry has one,
+  # is copied as installed and never re-archived.
+  $rpPins = Get-BrokerPythonProgramTable $Replace
+  $rpInputs = Read-BrokerPythonProgramInputs $rpPins
+  $tree = Join-Path $Out "backends\$Replace"
+  $notInstalled = @(Get-BrokerLockedPackagesNotInstalled ([byte[]]$rpInputs.Lock) (Join-Path $tree 'Lib\site-packages'))
+  if ($notInstalled.Count) { throw (Get-BrokerMessage 'gen.replace-lock-differs' "$Replace" "$($notInstalled -join ', ')") }
   $confPath = Join-Path $Out "backends\$Replace.conf"
   $sha = { param([byte[]]$b) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)) }
   $oldConf = [IO.File]::ReadAllBytes($confPath)
-  $newConf = $utf8.GetBytes((New-BrokerPythonProgramConf (Get-BrokerPythonProgramTable $Replace) $roots))
-  if ([Linq.Enumerable]::SequenceEqual($oldConf, $newConf)) { throw (Get-BrokerMessage 'gen.replace-same' "$Replace") }
-  [IO.File]::WriteAllBytes($confPath, $newConf)
+  $newConf = $utf8.GetBytes((New-BrokerPythonProgramConf $rpPins $roots))
+  $fileLines = [Collections.Generic.List[string]]::new()
+  foreach ($set in $rpInputs.Modules, $rpInputs.Files) {
+    foreach ($name in $set.Keys) {
+      $path = Join-Path $tree $name
+      $new = [byte[]]$set[$name]
+      $old = if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllBytes($path) } else { [byte[]]@() }
+      if (-not [Linq.Enumerable]::SequenceEqual($old, $new)) {
+        [IO.File]::WriteAllBytes($path, $new)
+        $fileLines.Add((Get-BrokerMessage 'gen.replace-file' "$Replace" "$name" "$(if ($old.Length) { & $sha $old } else { '-' })" "$(& $sha $new)"))
+      }
+    }
+  }
+  $confSame = [Linq.Enumerable]::SequenceEqual($oldConf, $newConf)
+  if ($confSame -and $fileLines.Count -eq 0) { throw (Get-BrokerMessage 'gen.replace-same' "$Replace") }
+  if (-not $confSame) { [IO.File]::WriteAllBytes($confPath, $newConf) }
   $replaceLines = @(
     (Get-BrokerMessage 'gen.replace-header' "$Replace" "$Replace")
     (Get-BrokerMessage 'gen.replace-old' "$Replace" "$(& $sha $oldConf)")
     (Get-BrokerMessage 'gen.replace-new' "$Replace" "$(& $sha $newConf)")
-  )
+  ) + $fileLines
 }
 if (-not $copyInstalled) {
   [IO.File]::WriteAllText((Join-Path $Out "backends\$BrokerParamsBackend.json"), (New-BrokerParamsJson $roots), $utf8)

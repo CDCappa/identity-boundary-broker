@@ -803,6 +803,28 @@ function Read-BrokerPythonProgramInputs([Parameter(Mandatory)]$Pins) {
   $inputs
 }
 
+# The packages a pip requirements lock pins (`name==version` lines; option, hash and comment lines skipped) that are NOT
+# installed in $SitePackages at that version, as `name==version`. Installed means a `<name>-<version>.dist-info` folder,
+# whose name pip writes with every run of `-`, `_` and `.` in the project name as one `_`; both names are compared in
+# that form and case-insensitively, and the versions exactly. A replacement uses it to refuse an entry whose lock no
+# longer describes the interpreter tree it would keep.
+function Get-BrokerLockedPackagesNotInstalled([Parameter(Mandatory)][byte[]]$Lock, [Parameter(Mandatory)][string]$SitePackages) {
+  $norm = { param([string]$n) ([regex]::Replace($n, '[-_.]+', '_')).ToLowerInvariant() }
+  $installed = [Collections.Generic.HashSet[string]]::new()
+  if (Test-Path -LiteralPath $SitePackages) {
+    foreach ($d in [IO.Directory]::GetDirectories($SitePackages, '*.dist-info')) {
+      $stem = [IO.Path]::GetFileName($d) -replace '\.dist-info$', ''
+      $cut = $stem.IndexOf('-')
+      if ($cut -gt 0) { [void]$installed.Add("$(& $norm $stem.Substring(0, $cut))==$($stem.Substring($cut + 1))") }
+    }
+  }
+  $text = [Text.Encoding]::UTF8.GetString($Lock)
+  foreach ($m in [regex]::Matches($text, '(?m)^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\;]+)')) {
+    $want = "$(& $norm $m.Groups[1].Value)==$($m.Groups[2].Value)"
+    if (-not $installed.Contains($want)) { "$($m.Groups[1].Value)==$($m.Groups[2].Value)" }
+  }
+}
+
 # Writes the inputs read by Read-BrokerPythonProgramInputs into $Work (a folder that must not exist): the lock as
 # `lock.txt` and each module under `modules\`, the shape `broker stage` takes. Returns the two paths.
 function Write-BrokerPythonProgramInputs([Parameter(Mandatory)]$Inputs, [string]$Work) {
