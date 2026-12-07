@@ -20,7 +20,8 @@
 //! A backend is added to a live install in two elevated acts: `backend add` checks a source exactly
 //! as install does, refuses unless every OTHER backend in it equals the installed one byte for byte, and lands only the
 //! named backend under `<install>\pending\` with its data folder (and the source's `handout.exe` beside the relay when
-//! the install has none, never replacing one); `backend enable` refuses unless every secret its
+//! the install has none, never replacing one; `client replace` is the verb that replaces it); `backend enable` refuses
+//! unless every secret its
 //! configuration names is stored or incoming, then stops the service, moves it into `backends\`, starts the service and
 //! requires RUNNING, moving it back and restarting the service on any failure.
 //!
@@ -1925,8 +1926,11 @@ fn backend_replace(root: &Path, state: &Path, backend: &str) -> Result<(), Strin
 /// `<b>.json`, and a backend name holds no dot, so no backend replace or discard ever names it.
 pub const SERVICE_IMAGE: &str = "broker.exe";
 pub const SERVICE_STAGED: &str = "broker.exe.new";
+/// The copy a client replace stages beside `handout.exe`. The replaced client keeps its own name under `previous\`, which
+/// a backend's trio can never name either, since `handout.exe` holds a dot.
+pub const CLIENT_STAGED: &str = "handout.exe.new";
 
-/// What a service replace has made ready before the stop.
+/// What a binary replace has made ready before anything moves.
 struct ServiceSwap {
     old: String,
     new: String,
@@ -1934,15 +1938,50 @@ struct ServiceSwap {
     steps: Vec<(PathBuf, PathBuf)>,
 }
 
-/// Everything a service replace does BEFORE the stop, on `root`, refusing with "nothing was stopped" on any failure:
-/// `image` hashes to `expected`; no `broker.exe.new` is already there (an earlier run's copy is refused by name, never
-/// overwritten); `previous\` and an existing `previous\broker.exe` pass `judge`; the copy is created new beside the
-/// serving binary and hashed again; `preflight` runs that copy, so the new bytes load THIS install's serving
-/// configuration; only then is a superseded `previous\broker.exe` removed and `previous\` made if absent. The copy is
-/// removed again on every refusal after it exists. `pending\` is not judged here: `config::load` reads `broker.conf`
-/// and `backends\` only, and a pending backend is judged by its own `backend enable`.
+/// Everything a service replace does BEFORE the stop: `prepare_binary_replace` on the service binary.
 fn prepare_service_replace(
     root: &Path,
+    image: &[u8],
+    expected: &str,
+    judge: impl Fn(&Path) -> Result<(), String>,
+    make_previous: impl FnOnce(&Path) -> Result<(), String>,
+    preflight: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<ServiceSwap, String> {
+    prepare_binary_replace(root, SERVICE_IMAGE, SERVICE_STAGED, image, expected, judge, make_previous, preflight)
+}
+
+/// Everything a client replace does before its two renames: `prepare_binary_replace` on `handout.exe`, with no
+/// preflight, because the client loads no configuration of the install. An install without a client is refused: it
+/// receives one from the next `backend add` whose source carries it, and a replace of nothing would be that add.
+fn prepare_client_replace(
+    root: &Path,
+    image: &[u8],
+    expected: &str,
+    judge: impl Fn(&Path) -> Result<(), String>,
+    make_previous: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<ServiceSwap, String> {
+    if !exists(&root.join(HANDOUT)) {
+        return Err(format!(
+            "{} does not exist, so there is no client to replace; a `backend add` whose source carries {HANDOUT} places it; nothing was changed",
+            root.join(HANDOUT).display()
+        ));
+    }
+    prepare_binary_replace(root, HANDOUT, CLIENT_STAGED, image, expected, judge, make_previous, |_| Ok(()))
+}
+
+/// Everything a binary replace does BEFORE anything is stopped or moved, on `root`, refusing with "nothing was stopped"
+/// on any failure: `image` hashes to `expected`; no `<staged_name>` is already there (an earlier run's copy is refused
+/// by name, never overwritten); `previous\` and an existing `previous\<serving_name>` pass `judge`; the copy is created
+/// new beside the serving file and hashed again; `preflight` runs that copy (for the service binary, so the new bytes
+/// load THIS install's serving configuration); only then is a superseded `previous\<serving_name>` removed and
+/// `previous\` made if absent. The copy is removed again on every refusal after it exists. `pending\` is not judged
+/// here: `config::load` reads `broker.conf` and `backends\` only, and a pending backend is judged by its own
+/// `backend enable`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_binary_replace(
+    root: &Path,
+    serving_name: &str,
+    staged_name: &str,
     image: &[u8],
     expected: &str,
     judge: impl Fn(&Path) -> Result<(), String>,
@@ -1954,8 +1993,8 @@ fn prepare_service_replace(
     if got != want {
         return Err(format!("the binary's SHA-256 is {}, not the one given; nothing was stopped", to_hex(&got)));
     }
-    let (serving, staged, previous) = (root.join(SERVICE_IMAGE), root.join(SERVICE_STAGED), root.join(PREVIOUS));
-    let kept = previous.join(SERVICE_IMAGE);
+    let (serving, staged, previous) = (root.join(serving_name), root.join(staged_name), root.join(PREVIOUS));
+    let kept = previous.join(serving_name);
     if exists(&staged) {
         return Err(format!(
             "{} already exists (left by an earlier run) and is never overwritten; remove it and run again; nothing was stopped",
@@ -2082,6 +2121,46 @@ pub fn service_replace(binary: &Path, expected: &str) -> Result<(), String> {
     }
     println!("replaced: the service binary; the service is running");
     println!("old sha256 {old} (now in {}), new sha256 {new}", root.join(PREVIOUS).join(SERVICE_IMAGE).display());
+    Ok(())
+}
+
+/// `broker client replace --binary <file> --sha256 <hash>`: the hand-out client replaced in a live install. `backend add`
+/// places a client only where none exists, never over one, so this is the one verb that lands a newer client. The
+/// service is neither stopped nor started: the client is a separate program, each run of it a new process, so a run
+/// that started before the rename keeps the old image and the next one gets the new. `<file>` must sit where only
+/// administrators can change it. Everything that can refuse runs before the first rename; then the serving client
+/// moves to `previous\handout.exe` and the staged copy takes its name, every rename undone if the second one fails. The
+/// revert is the same verb pointed at `previous\handout.exe` and its digest.
+pub fn client_replace(binary: &Path, expected: &str) -> Result<(), String> {
+    require_elevated_trusted_copy()?;
+    let (root, state) = roots()?;
+    verify_install_tree(&root)?;
+    trusted_copy(binary).map_err(|e| format!("{e}; the new client must sit in a folder only administrators can write"))?;
+    let image = fs::read(binary).map_err(|e| format!("{}: {e}", binary.display()))?;
+    let make_previous = |p: &Path| {
+        tree::create_dir_with(p, INSTALL_TREE_SDDL)?;
+        judge_entry(p)
+    };
+    let swap = prepare_client_replace(&root, &image, expected, judge_entry, make_previous)?;
+    if let Err(e) = swap_with_rollback(&swap.steps, || Ok(()), || Ok(()), || Ok(())) {
+        let tail = if exists(&swap.staged) {
+            match fs::remove_file(&swap.staged) {
+                Ok(()) => format!("; {} removed", swap.staged.display()),
+                Err(r) => format!("; {} could NOT be removed ({r}): remove it before the next run", swap.staged.display()),
+            }
+        } else {
+            String::new()
+        };
+        return Err(format!("client replace {e}{tail}"));
+    }
+    let (old, new) = (&swap.old, &swap.new);
+    let line = format!("{} replace client: old sha256 {old}, new sha256 {new}\n", crate::clock::iso(crate::clock::now()));
+    let log = state.join("logs").join("broker.log");
+    if let Err(e) = OpenOptions::new().append(true).open(&log).and_then(|mut f| f.write_all(line.as_bytes())) {
+        eprintln!("{NAME}: the replace is done, but its line could NOT be written to {} ({e})", log.display());
+    }
+    println!("replaced: the hand-out client; the service was not touched");
+    println!("old sha256 {old} (now in {}), new sha256 {new}", root.join(PREVIOUS).join(HANDOUT).display());
     Ok(())
 }
 
@@ -2567,6 +2646,91 @@ mod tests {
         assert_eq!(read(&root, SERVICE_IMAGE).as_deref(), Some(&b"old service"[..]));
         assert!(!exists(&root.join(r"previous\broker.exe")));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A scratch install root with a serving `handout.exe` and nothing under `previous\`.
+    fn client_scratch(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("cli-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(HANDOUT), b"old client").unwrap();
+        root
+    }
+
+    #[test]
+    fn the_client_names_can_never_be_a_backend() {
+        assert!(!crate::is_valid_backend(HANDOUT));
+        assert!(!crate::is_valid_backend(CLIENT_STAGED));
+    }
+
+    #[test]
+    fn a_client_replace_serves_the_new_client_keeps_the_old_and_reverts_the_same_way() {
+        let root = client_scratch("good");
+        fs::write(root.join(SERVICE_IMAGE), b"serving broker").unwrap();
+        let swap = prepare_client_replace(&root, b"new client", &hex_of(b"new client"), ok, mkdir).unwrap();
+        assert_eq!((swap.old.as_str(), swap.new.as_str()), (hex_of(b"old client").as_str(), hex_of(b"new client").as_str()));
+        assert_eq!(read(&root, CLIENT_STAGED).as_deref(), Some(&b"new client"[..]));
+        swap_with_rollback(&swap.steps, || Ok(()), || panic!("no stop on success"), || panic!("no restart on success")).unwrap();
+        assert_eq!(read(&root, HANDOUT).as_deref(), Some(&b"new client"[..]));
+        assert_eq!(read(&root, r"previous\handout.exe").as_deref(), Some(&b"old client"[..]));
+        assert!(!exists(&root.join(CLIENT_STAGED)));
+        // The service binary and its kept name are never touched by a client replace.
+        assert_eq!(read(&root, SERVICE_IMAGE).as_deref(), Some(&b"serving broker"[..]));
+        assert!(!exists(&root.join(r"previous\broker.exe")));
+        let kept = fs::read(root.join(r"previous\handout.exe")).unwrap();
+        let back = prepare_client_replace(&root, &kept, &hex_of(&kept), ok, mkdir).unwrap();
+        swap_with_rollback(&back.steps, || Ok(()), || panic!("no stop"), || panic!("no restart")).unwrap();
+        assert_eq!(read(&root, HANDOUT).as_deref(), Some(&b"old client"[..]));
+        assert_eq!(read(&root, r"previous\handout.exe").as_deref(), Some(&b"new client"[..]));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_client_replace_on_an_install_without_a_client_is_refused_and_creates_nothing() {
+        let root = client_scratch("absent");
+        fs::remove_file(root.join(HANDOUT)).unwrap();
+        let e = prepare_client_replace(&root, b"new client", &hex_of(b"new client"), ok, |_| panic!("no previous\\"))
+            .err()
+            .unwrap();
+        let (staged, client, previous) =
+            (exists(&root.join(CLIENT_STAGED)), exists(&root.join(HANDOUT)), exists(&root.join(PREVIOUS)));
+        fs::remove_dir_all(&root).unwrap();
+        assert!(e.contains("no client to replace") && e.contains("backend add") && e.contains("nothing was changed"), "{e}");
+        assert!(!staged && !client && !previous);
+    }
+
+    #[test]
+    fn a_client_replace_refuses_a_stale_copy_a_wrong_digest_and_the_serving_bytes() {
+        let root = client_scratch("refusals");
+        let wrong = prepare_client_replace(&root, b"new client", &hex_of(b"other"), ok, mkdir);
+        let same = prepare_client_replace(&root, b"old client", &hex_of(b"old client"), ok, mkdir);
+        let none_staged = !exists(&root.join(CLIENT_STAGED));
+        fs::write(root.join(CLIENT_STAGED), b"left by an earlier run").unwrap();
+        let stale = prepare_client_replace(&root, b"new client", &hex_of(b"new client"), ok, mkdir);
+        let stale_kept = read(&root, CLIENT_STAGED);
+        let serving = read(&root, HANDOUT);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(wrong.err().unwrap().contains("not the one given"));
+        assert!(same.err().unwrap().contains("nothing to replace"));
+        assert!(none_staged);
+        let e = stale.err().unwrap();
+        assert!(e.contains(CLIENT_STAGED) && e.contains("never overwritten"), "{e}");
+        assert_eq!(stale_kept.as_deref(), Some(&b"left by an earlier run"[..]));
+        assert_eq!(serving.as_deref(), Some(&b"old client"[..]));
+    }
+
+    #[test]
+    fn a_kept_client_any_non_administrator_can_change_is_refused_before_any_copy() {
+        let root = client_scratch("foreign");
+        fs::create_dir(root.join(PREVIOUS)).unwrap();
+        fs::write(root.join(r"previous\handout.exe"), b"planted").unwrap();
+        let e = prepare_client_replace(&root, b"new client", &hex_of(b"new client"), judge_entry, mkdir).err().unwrap();
+        let staged = exists(&root.join(CLIENT_STAGED));
+        let kept = read(&root, r"previous\handout.exe");
+        fs::remove_dir_all(&root).unwrap();
+        assert!(e.contains("previous"), "{e}");
+        assert!(!staged);
+        assert_eq!(kept.as_deref(), Some(&b"planted"[..]));
     }
 
     #[test]

@@ -140,6 +140,7 @@ fn main() -> ExitCode {
         ["backend", "discard", "--backend", b] => install::backend_discard(b, false),
         ["backend", "discard", "--previous", "--backend", b] => install::backend_discard(b, true),
         ["service", "replace", "--binary", file, "--sha256", hash] => install::service_replace(Path::new(file), hash),
+        ["client", "replace", "--binary", file, "--sha256", hash] => install::client_replace(Path::new(file), hash),
         ["ssh-key", "show", "--backend", b] => install::ssh_key_show(b),
         ["ssh-key", "regenerate", "--backend", b, "--key", k] => install::ssh_key_regenerate(b, k),
         ["service", "grant-control"] => armctl::service_control_right(true),
@@ -203,6 +204,9 @@ fn main() -> ExitCode {
             eprintln!("  broker service replace --binary <file> --sha256 <hash>   (elevated)");
             eprintln!("                               the service's own binary replaced without uninstalling; the old");
             eprintln!("                               one goes to <install>\\previous\\broker.exe, rolled back if it fails");
+            eprintln!("  broker client replace --binary <file> --sha256 <hash>    (elevated)");
+            eprintln!("                               the hand-out client replaced in a live install, the service not");
+            eprintln!("                               touched; the old one goes to <install>\\previous\\handout.exe");
             eprintln!("  broker ssh-key show --backend <name>                     (elevated)");
             eprintln!("                               each generated key's public line, only when it agrees with the");
             eprintln!("                               ledger; paste it at the server and compare the fingerprint there");
