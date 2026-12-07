@@ -218,6 +218,38 @@ Any process of the same user can read a running program's environment. So a valu
 other users, and it is protected while no program holds it. It is not protected from the user's other processes while
 the program runs.
 
+### Give a stored value to a Windows service
+
+A service that runs under its own virtual account can read a value that the user's processes never reach. Its conf names
+the service instead of a variable:
+
+```
+kind = handout
+secret = EXAMPLE_BOT_TOKEN
+service = example-bot-service
+```
+
+The service starts `handout.exe` as a child, with no shell, and reads the child's standard output into memory:
+
+```
+handout.exe --name <conf name> --stdout
+```
+
+- The pipe of such a conf grants access to `NT SERVICE\<service>` alone. The client user and SYSTEM get no entry in its
+  DACL, and the broker also compares the client's user to that account before it reads the request.
+- The service's SID is derived from its name the way Windows derives it, so the conf loads before the service exists.
+- `handout.exe` checks that the broker's service owns the pipe before it sends anything, as in program mode. It writes
+  the value once to its standard output, with no newline, and exits with code 0. It exits with code 2 and writes
+  nothing to standard output when it or the broker refuses, and when its standard output is a console.
+- A conf names `env` or `service`, never both, and a `service` conf takes no `armed` window: a service restarts
+  unattended. Each mode of `handout.exe` refuses the other kind of conf.
+- The log line of a request reports `<stdout>` as the program.
+- The service's name is lowercase letters, digits and dashes, starts with a letter, and is at most 64 characters.
+
+The value then lives in the memory of a process that runs as the service's account, which is another identity than the
+user's. An unelevated process of the user is not granted access to read that process's memory or environment. An
+administrator still is, as with every service.
+
 ## Uninstall
 
 In an administrator console, run this command from the extracted release folder:

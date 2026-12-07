@@ -1,16 +1,20 @@
 //! The hand-out: one stored value given to one program the caller starts, for a program that must hold the value
 //! itself. The service answers on `\\.\pipe\<NAME>-handout\<name>`, one pipe per `kind = handout` conf; `handout.exe`
-//! is the only client. This module holds the wire format both sides speak and the row the service logs per request.
+//! is the only client, in program mode for an `env =` conf and in `--stdout` mode for a `service =` conf. This module holds the wire format both sides speak and the row the service logs per request.
 //!
 //! The client sends ONE line: the program it was asked to start, as the caller gave it. The broker cannot verify that
 //! line, so it is only logged, marked as reported by the client. The service answers ONE line, either
 //!
 //! ```text
 //! ok <VARIABLE> <length>       followed by exactly <length> bytes of the value
+//! ok - <length>                the same, for a conf that names a service: the value goes to the client's stdout
 //! refused <reason>
 //! ```
 //!
-//! and closes the connection. The variable comes from the signed conf, never from the client.
+//! and closes the connection. The variable, or the dash, comes from the signed conf, never from the client. The client
+//! puts a value only where the header says: a variable's value is never printed and a service's value never enters an
+//! environment. That is a record of intent, not the boundary: the boundary is the pipe's DACL and the broker's check
+//! of who opened it.
 
 use crate::clock::iso;
 use crate::jsonrpc::quote;
@@ -55,9 +59,27 @@ pub fn parse_request(line: &[u8]) -> Result<String, String> {
     Ok(text.to_string())
 }
 
+/// What the request line of a client in stdout mode reports, since it starts no program.
+pub const STDOUT_REPORTED: &str = "<stdout>";
+
+/// The header's mark for a value that goes to the client's standard output.
+const STDOUT_MARK: &str = "-";
+
+/// Where the client puts a served value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// Into this variable of the one program the client starts.
+    Variable(String),
+    /// To the client's standard output, read by the service that started the client.
+    Stdout,
+}
+
 /// The header of a served reply, newline included.
-pub fn served_header(env: &str, len: usize) -> String {
-    format!("ok {env} {len}\n")
+pub fn served_header(to: &Delivery, len: usize) -> String {
+    match to {
+        Delivery::Variable(env) => format!("ok {env} {len}\n"),
+        Delivery::Stdout => format!("ok {STDOUT_MARK} {len}\n"),
+    }
 }
 
 /// A refusal reply, newline included: one line, control characters replaced, bounded.
@@ -76,7 +98,7 @@ pub fn refused_line(reason: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    Served { env: String, len: usize },
+    Served { to: Delivery, len: usize },
     Refused(String),
 }
 
@@ -87,20 +109,24 @@ pub fn parse_reply(line: &[u8]) -> Result<Reply, String> {
         return Ok(Reply::Refused(reason.to_string()));
     }
     let rest = text.strip_prefix("ok ").ok_or("the broker's reply is neither ok nor refused")?;
-    let (env, len) = rest.split_once(' ').ok_or("the broker's reply has no length")?;
-    if !crate::config::is_env_name(env) {
-        return Err("the broker's reply names no variable".into());
-    }
+    let (target, len) = rest.split_once(' ').ok_or("the broker's reply has no length")?;
+    let to = if target == STDOUT_MARK {
+        Delivery::Stdout
+    } else if crate::config::is_env_name(target) {
+        Delivery::Variable(target.to_string())
+    } else {
+        return Err("the broker's reply names no variable and no stdout".into());
+    };
     let len: usize = len.parse().map_err(|_| "the broker's reply length is not a number".to_string())?;
     if len == 0 || len > VALUE_MAX {
         return Err(format!("the broker's reply length {len} is outside 1..={VALUE_MAX}"));
     }
-    Ok(Reply::Served { env: env.to_string(), len })
+    Ok(Reply::Served { to, len })
 }
 
-/// What the client received: the variable and the value, which the caller zeroes after use, or the refusal.
+/// What the client received: where the value goes and the value, which the caller zeroes after use, or the refusal.
 pub enum Answer {
-    Served { env: String, value: Vec<u8> },
+    Served { to: Delivery, value: Vec<u8> },
     Refused(String),
 }
 
@@ -126,7 +152,7 @@ pub fn exchange(pipe: &crate::client::Pipe, program: &str) -> Result<Answer, Str
     }
     match parse_reply(&line)? {
         Reply::Refused(why) => Ok(Answer::Refused(why)),
-        Reply::Served { env, len } => {
+        Reply::Served { to, len } => {
             let mut value = vec![0u8; len];
             let mut got = 0;
             while got < len {
@@ -143,7 +169,7 @@ pub fn exchange(pipe: &crate::client::Pipe, program: &str) -> Result<Answer, Str
                 }
                 got += n;
             }
-            Ok(Answer::Served { env, value })
+            Ok(Answer::Served { to, value })
         }
     }
 }
@@ -213,10 +239,19 @@ mod tests {
 
     #[test]
     fn a_reply_is_served_with_a_bounded_length_or_refused() {
+        let gh = Delivery::Variable("GH_TOKEN".into());
         assert_eq!(
-            parse_reply(served_header("GH_TOKEN", 40).trim_end().as_bytes()),
-            Ok(Reply::Served { env: "GH_TOKEN".into(), len: 40 })
+            parse_reply(served_header(&gh, 40).trim_end().as_bytes()),
+            Ok(Reply::Served { to: gh, len: 40 })
         );
+        // A service row's header names stdout, and it reads back as stdout, never as a variable.
+        assert_eq!(served_header(&Delivery::Stdout, 46), "ok - 46\n");
+        assert_eq!(parse_reply(b"ok - 46"), Ok(Reply::Served { to: Delivery::Stdout, len: 46 }));
+        for bad in ["ok -- 3", "ok - 0", "ok -  3", "ok -x 3"] {
+            assert!(parse_reply(bad.as_bytes()).is_err(), "{bad}");
+        }
+        // The stdout client's report is a request line like any other.
+        assert!(request_line(STDOUT_REPORTED).is_ok());
         let refused = refused_line("disarmed\nok GH_TOKEN 3");
         assert_eq!(refused.matches('\n').count(), 1);
         assert_eq!(parse_reply(refused.trim_end().as_bytes()), Ok(Reply::Refused("disarmed ok GH_TOKEN 3".into())));

@@ -111,6 +111,7 @@ $profileDoc = [ordered]@{
   BrokerHandouts       = @(
     [ordered]@{ Backend = 'example-db'; SecretStore = 'EXAMPLE_DB_PASSWORD'; Env = 'PGPASSWORD'; ArmCeilingMinutes = $null }
     [ordered]@{ Backend = 'example-token'; SecretStore = 'EXAMPLE_REPO_TOKEN'; Env = 'GH_TOKEN'; ArmCeilingMinutes = 15 }
+    [ordered]@{ Backend = 'example-bot'; SecretStore = 'EXAMPLE_BOT_TOKEN'; Service = 'example-bot-service'; ArmCeilingMinutes = $null }
   )
 }
 $BrokerProfilePath = Join-Path $profileDir 'example-profile.json'
@@ -527,7 +528,7 @@ Assert-Arm 'ssh-b-alone'                      { param($f) $f[$sa] = $null } '' -
 
 # The hand-out entries. The backend-secret rule first: a store under any backend's prefix, in any letter case, is refused, the
 # MCP secret, the imported seed and the generated seed alike. Each arm changes one field of a copy of a clean entry.
-$hoDb = $BrokerHandouts[0]; $hoTok = $BrokerHandouts[1]
+$hoDb = $BrokerHandouts[0]; $hoTok = $BrokerHandouts[1]; $hoSvc = $BrokerHandouts[2]
 function Assert-HoPins([string]$Name, $Base, [scriptblock]$Mutate, [string]$Expect) {
   $script:n++
   $e = [ordered]@{}; foreach ($k in $Base.Keys) { $e[$k] = $Base[$k] }
@@ -553,6 +554,14 @@ Assert-HoPins 'ho-field-extra'                $hoDb  { param($e) $e['Extra'] = 1
 Assert-HoPins 'ho-field-missing'              $hoDb  { param($e) $e.Remove('ArmCeilingMinutes') } 'is missing the fields ArmCeilingMinutes'
 Assert-HoPins 'ho-name-of-another-backend'      $hoDb  { param($e) $e.Backend = 'example-ssh-a' } 'is already the name of another backend'
 Assert-HoPins 'ho-name-malformed'          $hoDb  { param($e) $e.Backend = 'Example_DB' } 'is not a backend name'
+# A service entry: Service instead of Env, never both, never neither, and no window.
+Assert-HoPins 'ho-service-clean'              $hoSvc $null ''
+Assert-HoPins 'ho-service-and-env'            $hoSvc { param($e) $e['Env'] = 'BOT_TOKEN' } 'names exactly one of Env'
+Assert-HoPins 'ho-neither-env-nor-service'    $hoDb  { param($e) $e.Remove('Env') } 'names exactly one of Env'
+Assert-HoPins 'ho-service-with-window'        $hoSvc { param($e) $e.ArmCeilingMinutes = 15 } 'takes no ArmCeilingMinutes'
+Assert-HoPins 'ho-service-uppercase'          $hoSvc { param($e) $e.Service = 'Example-Bot' } 'is not a service name'
+Assert-HoPins 'ho-service-with-a-slash'       $hoSvc { param($e) $e.Service = 'nt service\example-bot' } 'is not a service name'
+Assert-HoPins 'ho-service-too-long'           $hoSvc { param($e) $e.Service = 'a' * 65 } 'is not a service name'
 # One conf per stored value: a second entry naming the first one's store in another letter case refuses.
 $savedHo = $BrokerHandouts
 $BrokerHandouts = @($hoDb, [ordered]@{ Backend = 'example-db-two'; SecretStore = 'example_db_password'; Env = 'DB_PASS'; ArmCeilingMinutes = $null })
@@ -563,13 +572,16 @@ Write-Cell 'ho-store-of-two-hand-outs' (($dupe -join ' | ') -like '*is named by 
 $genDb = New-BrokerHandoutConf $hoDb; $genTok = New-BrokerHandoutConf $hoTok
 Write-Cell 'ho-conf-unarmed' ($genDb -cnotmatch 'armed' -and $genDb -cmatch "(?m)^secret = EXAMPLE_DB_PASSWORD$" -and $genDb -cmatch "(?m)^env = PGPASSWORD$") ($genDb -replace "`n", ' / ')
 Write-Cell 'ho-conf-armed' ($genTok -cmatch "(?m)^armed = yes$" -and $genTok -cmatch "(?m)^arm-ceiling-minutes = 15$") ($genTok -replace "`n", ' / ')
+$genSvc = New-BrokerHandoutConf $hoSvc
+Write-Cell 'ho-conf-service' ($genSvc -cmatch "(?m)^service = example-bot-service$" -and $genSvc -cnotmatch '(?m)^(env|armed|arm-ceiling-minutes) ') ($genSvc -replace "`n", ' / ')
 # A source carrying the hand-outs: each conf judged by equality with its entry, with no parameter file and no folder.
-$hd = 'backends\example-db.conf'; $ht = 'backends\example-token.conf'
-$addHo = { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb; $f[$ht] = New-BrokerHandoutConf $hoTok }
+$hd = 'backends\example-db.conf'; $ht = 'backends\example-token.conf'; $hs = 'backends\example-bot.conf'
+$addHo = { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb; $f[$ht] = New-BrokerHandoutConf $hoTok; $f[$hs] = New-BrokerHandoutConf $hoSvc }
 Assert-Arm 'ho-source-clean'                  $addHo ''
 Assert-Arm 'ho-source-one-hand-out'        { param($f) $f[$hd] = New-BrokerHandoutConf $hoDb } ''
 Assert-Arm 'ho-conf-with-another-variable'         { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'env = PGPASSWORD', 'env = POSTGRES_PASSWORD' } "${hd}: differs from the generated one"
 Assert-Arm 'ho-conf-with-backend-secret'    { param($f) & $addHo $f; $f[$hd] = $f[$hd] -replace 'secret = EXAMPLE_DB_PASSWORD', 'secret = EX_A_CLIENT_SECRET' } "${hd}: differs from the generated one"
+Assert-Arm 'ho-conf-service-as-a-variable'     { param($f) & $addHo $f; $f[$hs] = $f[$hs] -replace 'service = example-bot-service', 'env = BOT_TOKEN' } "${hs}: differs from the generated one"
 Assert-Arm 'ho-conf-armed-without-window'        { param($f) & $addHo $f; $f[$ht] = ($f[$ht] -split "`n" | Where-Object { $_ -notlike 'arm*' }) -join "`n" } "${ht}: differs from the generated one"
 Assert-Arm 'ho-conf-outside-the-profile'          { param($f) & $addHo $f; $f['backends\example-other.conf'] = "kind = handout`nsecret = EXAMPLE_OTHER`nenv = OTHER`n" } 'example-other.conf: that backend is not'
 Assert-Arm 'ho-with-parameters'                 { param($f) & $addHo $f; $f['backends\example-db.json'] = '{}' } 'a hand-out carries no parameter file'

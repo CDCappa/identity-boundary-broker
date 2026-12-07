@@ -273,7 +273,12 @@ fn check_config() -> ExitCode {
             }
             for (name, h) in handouts {
                 println!("{}: {}", handout_pipe_path(&name), config::HANDOUT_KIND);
-                println!("  hands out {} as {}", h.store, h.env);
+                match &h.receiver {
+                    config::Receiver::Program { env } => println!("  hands out {} as {env}", h.store),
+                    config::Receiver::Service { name: s } => {
+                        println!("  hands out {} on stdout to NT SERVICE\\{s} alone", h.store)
+                    }
+                }
                 match h.arm_ceiling_minutes {
                     Some(c) => println!("  only while armed (ceiling {c} minutes)"),
                     None => println!("  with no window"),
@@ -530,8 +535,8 @@ fn start(stop: HANDLE) -> Result<Running, String> {
     }
     let handouts: Vec<Arc<Handout>> = handout_configs
         .into_iter()
-        .map(|(name, cfg)| Arc::new(Handout { path: handout_pipe_path(&name), name, cfg, window: Mutex::new(None) }))
-        .collect();
+        .map(|(name, cfg)| Handout::new(name, cfg, &client).map(Arc::new))
+        .collect::<Result<_, _>>()?;
     let arming = Arming::start(&backends, &handouts, &state_dir()?, &own, &broker, Arc::clone(&log));
 
     // Every instance of every pipe is created before any is served, so a name held by someone else stops the
@@ -553,11 +558,16 @@ fn start(stop: HANDLE) -> Result<Running, String> {
             agent_instances.push((Arc::clone(a), pipe));
         }
     }
-    // A hand-out pipe takes the backend pipes' descriptor: owned by the service, the client user may read and write.
+    // A program row's pipe takes the backend pipes' descriptor: owned by the service, the client user may read and
+    // write. A service row's pipe admits that service's virtual account and no one else.
     let mut handout_instances = Vec::new();
     for h in &handouts {
+        let own_security = match h.delivery {
+            handout::Delivery::Variable(_) => None,
+            handout::Delivery::Stdout => Some(PipeSecurity::for_one_client(&own, &h.reader)?),
+        };
         for i in 0..HANDOUT_SESSIONS {
-            let pipe = create_instance(&h.path, &security, i, HANDOUT_SESSIONS)?;
+            let pipe = create_instance(&h.path, own_security.as_ref().unwrap_or(&security), i, HANDOUT_SESSIONS)?;
             handout_instances.push((Arc::clone(h), pipe));
         }
     }
@@ -576,7 +586,7 @@ fn start(stop: HANDLE) -> Result<Running, String> {
     }
     for (h, pipe) in handout_instances {
         let log = Arc::clone(&log);
-        let ctx = HandoutContext { secrets: secrets_dir.clone(), client: client.clone() };
+        let ctx = HandoutContext { secrets: secrets_dir.clone() };
         thread::spawn(move || serve_handout(&h, &pipe, stop as HANDLE, &log, &ctx));
     }
     if let Some(arming) = arming {
@@ -690,8 +700,20 @@ impl PipeSecurity {
         service_mask: u32,
         client_mask: u32,
     ) -> Result<PipeSecurity, String> {
-        let sids = vec![service.to_vec(), client.to_vec(), system.to_vec()];
-        let grants = [(0usize, service_mask), (1, client_mask), (2, client_mask)];
+        PipeSecurity::from_grants(&[(service, service_mask), (client, client_mask), (system, client_mask)])
+    }
+
+    /// The descriptor of a hand-out pipe whose conf names a service: owned by the broker's account, and the service's
+    /// virtual account is the one other SID with any right. SYSTEM gets no ACE here, unlike every other pipe, because
+    /// the row exists for one reader.
+    fn for_one_client(service: &[u8], reader: &[u8]) -> Result<PipeSecurity, String> {
+        PipeSecurity::from_grants(&[(service, FILE_ALL_ACCESS), (reader, CLIENT_GRANT)])
+    }
+
+    /// One allow ACE per entry, in order; the first entry's SID owns the descriptor.
+    fn from_grants(entries: &[(&[u8], u32)]) -> Result<PipeSecurity, String> {
+        let sids: Vec<Vec<u8>> = entries.iter().map(|(sid, _)| sid.to_vec()).collect();
+        let grants: Vec<(usize, u32)> = entries.iter().enumerate().map(|(i, (_, mask))| (i, *mask)).collect();
         unsafe {
             let ace_base = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
             let size = std::mem::size_of::<ACL>()
@@ -1706,14 +1728,35 @@ struct Handout {
     name: String,
     path: String,
     cfg: HandoutConfig,
+    /// The one user a request is served to: the install's client user, or the service's virtual account.
+    reader: Vec<u8>,
+    /// Where the client puts the value, sent in the served header.
+    delivery: handout::Delivery,
     /// For a conf with `armed = yes`: the open window's nonce and end, set only by the arm thread. `None`: disarmed.
     window: Mutex<Option<(String, i64)>>,
 }
 
-/// What every hand-out thread shares: the store and the one user whose processes may ask.
+/// What every hand-out thread shares: the store.
 struct HandoutContext {
     secrets: PathBuf,
-    client: Vec<u8>,
+}
+
+impl Handout {
+    /// The served form of conf `name`. A program row is served to the install's client user and its value goes into
+    /// the conf's variable; a service row is served to `NT SERVICE\<service>`, whose SID is derived from the name as
+    /// Windows derives it, so the service need not be installed yet, and its value goes to the client's stdout.
+    fn new(name: String, cfg: HandoutConfig, client: &[u8]) -> Result<Handout, String> {
+        let (reader, delivery) = match &cfg.receiver {
+            config::Receiver::Program { env } => (client.to_vec(), handout::Delivery::Variable(env.clone())),
+            config::Receiver::Service { name: service } => {
+                let sid = identity_boundary_broker::service_sid(service)
+                    .and_then(|s| sid_from_string(&s))
+                    .map_err(|e| format!("handout {name}: the service {service} has no SID ({e})"))?;
+                (sid, handout::Delivery::Stdout)
+            }
+        };
+        Ok(Handout { path: handout_pipe_path(&name), name, cfg, reader, delivery, window: Mutex::new(None) })
+    }
 }
 
 fn serve_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: &HandoutContext) {
@@ -1751,14 +1794,15 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
     let mut nonce: Option<String> = None;
     let mut header_sent = false;
     let outcome = (|| -> Result<(), String> {
-        // WIP: a service conf is parsed but not served yet; its pipe, SID check and stdout header come next.
-        let config::Receiver::Program { env } = &h.cfg.receiver else {
-            return Err("a service hand-out is not served by this build".into());
-        };
-        // The pipe's DACL already admits only the client user and SYSTEM; this names the refusal in a row.
+        // The pipe's DACL already admits only the row's reader (and SYSTEM, for a program row); this check holds even
+        // if the DACL were wrong, and names the refusal in a row.
         let user = pipe_client_user(pipe)?;
-        if unsafe { EqualSid(user.as_ptr() as *mut c_void, ctx.client.as_ptr() as *mut c_void) } == 0 {
-            return Err(format!("the client runs as {}, not as the install's client user", sid_to_string(&user)));
+        if unsafe { EqualSid(user.as_ptr() as *mut c_void, h.reader.as_ptr() as *mut c_void) } == 0 {
+            let whom = match h.delivery {
+                handout::Delivery::Variable(_) => "the install's client user".to_string(),
+                handout::Delivery::Stdout => format!("the row's service account {}", sid_to_string(&h.reader)),
+            };
+            return Err(format!("the client runs as {}, not as {whom}", sid_to_string(&user)));
         }
         let line = read_request_line(pipe, stop)?;
         reported = Some(handout::parse_request(&line)?);
@@ -1788,7 +1832,7 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
             if value.is_empty() || value.len() > handout::VALUE_MAX {
                 return Err(format!("the stored value's length {} is outside 1..={}", value.len(), handout::VALUE_MAX));
             }
-            let header = handout::served_header(env, value.len());
+            let header = handout::served_header(&h.delivery, value.len());
             match pipe.write_all(header.as_bytes(), stop) {
                 Ok(true) => {}
                 Ok(false) => return Err("the service stopped before the value was sent".to_string()),
@@ -2358,7 +2402,7 @@ mod arming_tests {
             container: None,
         });
         let hcfg = config::parse_handout("kind = handout\nsecret = TOKEN_STORE\nenv = TOKEN\narmed = yes\narm-ceiling-minutes = 15\n").unwrap();
-        let handout = Arc::new(Handout { name: "token".into(), path: handout_pipe_path("token"), cfg: hcfg, window: Mutex::new(None) });
+        let handout = Arc::new(Handout::new("token".into(), hcfg, &token_user_sid().unwrap()).unwrap());
         let retired = Default::default();
         let mut arming = Arming {
             arm_dir: dir.join("arm"),
@@ -2731,9 +2775,9 @@ mod tests {
         fs::write(secrets.join("TOKEN_STORE.dpapi"), dpapi(value, true).unwrap()).unwrap();
         let log = Log::new(logs.clone());
         let me = token_user_sid().unwrap();
-        let ctx = HandoutContext { secrets: secrets.clone(), client: me.clone() };
+        let ctx = HandoutContext { secrets: secrets.clone() };
         let armed = config::parse_handout("kind = handout\nsecret = TOKEN_STORE\nenv = TOKEN\narmed = yes\narm-ceiling-minutes = 15\n").unwrap();
-        let h = Handout { name: "token".into(), path: handout_pipe_path("token"), cfg: armed, window: Mutex::new(None) };
+        let h = Handout::new("token".into(), armed.clone(), &me).unwrap();
 
         // Disarmed: refused, and the row names the reason.
         assert!(matches!(handout_once("disarmed", &h, &ctx, &log), Answer::Refused(r) if r.contains("disarmed")));
@@ -2741,8 +2785,8 @@ mod tests {
         const N: &str = "0123456789abcdef0123456789abcdef";
         *h.window.lock().unwrap() = Some((N.into(), now() + 600));
         match handout_once("armed", &h, &ctx, &log) {
-            Answer::Served { env, value: mut got } => {
-                assert_eq!(env, "TOKEN");
+            Answer::Served { to, value: mut got } => {
+                assert_eq!(to, identity_boundary_broker::handout::Delivery::Variable("TOKEN".into()));
                 assert_eq!(got.as_slice(), value.as_slice());
                 got.fill(0);
             }
@@ -2752,16 +2796,12 @@ mod tests {
         *h.window.lock().unwrap() = Some((N.into(), now() - 1));
         assert!(matches!(handout_once("expired", &h, &ctx, &log), Answer::Refused(r) if r.contains("expired")));
         // Another client user: refused, though the pipe admitted the open.
-        let other = HandoutContext { secrets: secrets.clone(), client: sid_from_string(SYSTEM_SID).unwrap() };
-        *h.window.lock().unwrap() = Some((N.into(), now() + 600));
-        assert!(matches!(handout_once("wrong-user", &h, &other, &log), Answer::Refused(r) if r.contains("client user")));
+        let other = Handout::new("token".into(), armed, &sid_from_string(SYSTEM_SID).unwrap()).unwrap();
+        *other.window.lock().unwrap() = Some((N.into(), now() + 600));
+        assert!(matches!(handout_once("wrong-user", &other, &ctx, &log), Answer::Refused(r) if r.contains("client user")));
         // A stored value that is gone: refused.
-        let plain = Handout {
-            name: "gone".into(),
-            path: handout_pipe_path("gone"),
-            cfg: config::parse_handout("kind = handout\nsecret = GONE_STORE\nenv = GONE\n").unwrap(),
-            window: Mutex::new(None),
-        };
+        let gone = config::parse_handout("kind = handout\nsecret = GONE_STORE\nenv = GONE\n").unwrap();
+        let plain = Handout::new("gone".into(), gone, &me).unwrap();
         assert!(matches!(handout_once("gone", &plain, &ctx, &log), Answer::Refused(r) if r.contains("cannot be read")));
 
         // The rows rotate by month, and this month's file holds every row.
@@ -2792,6 +2832,83 @@ mod tests {
     }
 
     #[test]
+    fn a_service_row_is_served_to_its_service_account_alone_and_on_stdout() {
+        use identity_boundary_broker::handout::{Answer, Delivery};
+        let root = std::env::temp_dir().join(format!("{NAME}-handout-service-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (secrets, logs) = (root.join("secrets"), root.join("logs"));
+        fs::create_dir_all(&secrets).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let value = b"SERVICE-ROW-VALUE-MARKER";
+        fs::write(secrets.join("BOT_STORE.dpapi"), dpapi(value, true).unwrap()).unwrap();
+        let log = Log::new(logs.clone());
+        let ctx = HandoutContext { secrets };
+        let me = token_user_sid().unwrap();
+        let cfg = config::parse_handout("kind = handout\nsecret = BOT_STORE\nservice = example-bot-service\n").unwrap();
+        let h = Handout::new("bot".into(), cfg, &me).unwrap();
+        // The reader is the service's virtual account, never the install's client user. The SID is the one
+        // `sc.exe showsid example-bot-service` printed for that name with no such service installed.
+        assert_eq!(sid_to_string(&h.reader), "S-1-5-80-1197553394-2375689896-882985728-1776457059-3056168551");
+        assert_eq!(h.delivery, Delivery::Stdout);
+        // This test runs as a user, not as the service: refused before the request is read, so no `requested` row.
+        match handout_once("service-wrong-user", &h, &ctx, &log) {
+            Answer::Refused(r) => assert!(r.contains("the row's service account"), "{r}"),
+            Answer::Served { value: mut got, .. } => {
+                got.fill(0);
+                panic!("a service row served a user");
+            }
+        }
+        // The control: the same stored value under a row whose reader is this user is served, to stdout.
+        let mine = Handout { reader: me, ..Handout::new("bot".into(), h.cfg.clone(), &[]).unwrap() };
+        match handout_once("service-control", &mine, &ctx, &log) {
+            Answer::Served { to, value: mut got } => {
+                assert_eq!(to, Delivery::Stdout);
+                assert_eq!(got.as_slice(), value.as_slice());
+                got.fill(0);
+            }
+            Answer::Refused(r) => panic!("the control was refused: {r}"),
+        }
+        let rows = fs::read_to_string(logs.join(format!("handout-{}.log", month(now())))).unwrap();
+        let rows: Vec<&str> = rows.lines().collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[0].contains("the row's service account"));
+        assert!(rows[1].contains(r#""outcome":"requested""#) && rows[2].contains(r#""outcome":"served""#));
+        assert!(!holds(rows.concat().as_bytes(), value), "the value reached the log");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_service_rows_pipe_grants_its_service_and_nobody_else() {
+        use windows_sys::Win32::Security::{GetAce, ACCESS_ALLOWED_ACE};
+        let me = token_user_sid().unwrap();
+        let service = sid_from_string(&identity_boundary_broker::service_sid("example-bot-service").unwrap()).unwrap();
+        let security = PipeSecurity::for_one_client(&me, &service).unwrap();
+        // Exactly two allow ACEs: the broker's account in full, the service with the client grant. No SYSTEM.
+        let acl = security._acl.as_ptr() as *const ACL;
+        let read = |i: u32| unsafe {
+            let mut ace: *mut c_void = null_mut();
+            assert_ne!(GetAce(acl, i, &mut ace), 0);
+            let ace = ace as *const ACCESS_ALLOWED_ACE;
+            let sid = std::ptr::addr_of!((*ace).SidStart) as *const u8;
+            let len = GetLengthSid(sid as *mut c_void) as usize;
+            ((*ace).Mask, std::slice::from_raw_parts(sid, len).to_vec())
+        };
+        assert_eq!(unsafe { (*acl).AceCount }, 2);
+        assert_eq!(read(0), (FILE_ALL_ACCESS, me.clone()));
+        assert_eq!(read(1), (CLIENT_GRANT, service.clone()));
+        // A pipe that grants the client right to the service alone, with this user's owner ACE emptied as the other
+        // tests do, refuses this user's open; the control grants it to this user and admits it.
+        let path = format!(r"\\.\pipe\{NAME}-test-{}-service-grant", std::process::id());
+        let refused = PipeSecurity::from_grants(&[(&me, 0), (&service, CLIENT_GRANT)]).unwrap();
+        let _pipe = ServerPipe::create(&path, &refused, true, 1).unwrap();
+        assert_eq!(open_as_relay(&path), Err(ERROR_ACCESS_DENIED));
+        let path = format!(r"\\.\pipe\{NAME}-test-{}-service-grant-control", std::process::id());
+        let admitted = PipeSecurity::from_grants(&[(&me, 0), (&me, CLIENT_GRANT)]).unwrap();
+        let _control = ServerPipe::create(&path, &admitted, true, 1).unwrap();
+        assert_eq!(open_as_relay(&path), Ok(()));
+    }
+
+    #[test]
     fn a_handout_whose_row_cannot_be_written_sends_nothing() {
         use identity_boundary_broker::handout::Answer;
         let root = std::env::temp_dir().join(format!("{NAME}-handout-norow-{}", std::process::id()));
@@ -2799,13 +2916,9 @@ mod tests {
         let secrets = root.join("secrets");
         fs::create_dir_all(&secrets).unwrap();
         fs::write(secrets.join("PLAIN_STORE.dpapi"), dpapi(b"NO-ROW-VALUE-MARKER", true).unwrap()).unwrap();
-        let ctx = HandoutContext { secrets: secrets.clone(), client: token_user_sid().unwrap() };
-        let h = Handout {
-            name: "plain".into(),
-            path: handout_pipe_path("plain"),
-            cfg: config::parse_handout("kind = handout\nsecret = PLAIN_STORE\nenv = PLAIN\n").unwrap(),
-            window: Mutex::new(None),
-        };
+        let ctx = HandoutContext { secrets: secrets.clone() };
+        let cfg = config::parse_handout("kind = handout\nsecret = PLAIN_STORE\nenv = PLAIN\n").unwrap();
+        let h = Handout::new("plain".into(), cfg, &token_user_sid().unwrap()).unwrap();
         // The control: with a writable log folder the same conf is served.
         let logs = root.join("logs");
         fs::create_dir_all(&logs).unwrap();
@@ -2834,13 +2947,9 @@ mod tests {
         fs::create_dir_all(&secrets).unwrap();
         fs::create_dir_all(&logs).unwrap();
         let log = Log::new(logs.clone());
-        let ctx = HandoutContext { secrets, client: token_user_sid().unwrap() };
-        let h = Handout {
-            name: "idle".into(),
-            path: handout_pipe_path("idle"),
-            cfg: config::parse_handout("kind = handout\nsecret = IDLE_STORE\nenv = IDLE\n").unwrap(),
-            window: Mutex::new(None),
-        };
+        let ctx = HandoutContext { secrets };
+        let cfg = config::parse_handout("kind = handout\nsecret = IDLE_STORE\nenv = IDLE\n").unwrap();
+        let h = Handout::new("idle".into(), cfg, &token_user_sid().unwrap()).unwrap();
         let bound = std::time::Duration::from_millis(u64::from(HANDOUT_REQUEST_MS));
         // `trickle`: one byte a second and never a newline, which a per-byte bound would let run for an hour.
         for (tag, trickle) in [("silent", false), ("trickle", true)] {

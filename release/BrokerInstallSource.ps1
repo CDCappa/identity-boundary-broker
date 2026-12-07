@@ -1037,21 +1037,26 @@ function Get-BrokerNodeProgramTreeRefusals([Parameter(Mandatory)]$Pins, [hashtab
   ,$out
 }
 
-# The HAND-OUT confs: a `kind = handout` conf names one stored value the broker hands to ONE program the client starts
-# through `handout.exe`, in one variable of that program's environment. No program, no folder and no parameter file.
-# Each entry of the profile's `BrokerHandouts` list holds:
+# The HAND-OUT confs: a `kind = handout` conf names one stored value the broker hands out through `handout.exe`, either
+# to ONE program the client starts, in one variable of that program's environment, or to ONE Windows service, on the
+# client's standard output. No program, no folder and no parameter file. Each entry of the profile's `BrokerHandouts`
+# list holds:
 # - `Backend`, the conf's name, which is also the name the client asks for.
 # - `SecretStore`, the stored name of the value. It may never be a value a backend runs on: a store that starts with any
 #   other backend's stored-name prefix, in any letter case, refuses here, as the service refuses it at its start
 #   (`config::load`). So the refusal comes before an install rather than after it.
-# - `Env`, the one variable the started program receives the value in.
+# - EITHER `Env`, the one variable the started program receives the value in, OR `Service`, the Windows service whose
+#   virtual account `NT SERVICE\<Service>` alone may ask (`config::is_service_name`: lowercase letters, digits and
+#   dashes, starting with a letter, at most 64). Never both.
 # - `ArmCeilingMinutes`: `$null` for a value handed out whenever the client asks, or the longest window `broker arm
 #   --handout` may open. A window may not outlast a backend's own: the generator writes no `broker.conf`, so every
-#   install it builds for runs the broker's default ceiling, `$BrokerHandoutMaxCeiling`.
+#   install it builds for runs the broker's default ceiling, `$BrokerHandoutMaxCeiling`. A `Service` entry takes
+#   `$null`: a service restarts unattended, and a window an operator must open would stop it.
 # The conf is generated whole from the entry and judged by equality.
 $BrokerHandouts = @(Get-BrokerProfileValue 'BrokerHandouts')
 $BrokerHandoutNames = @($BrokerHandouts | ForEach-Object { $_.Backend })
-$BrokerHandoutFields = @('Backend', 'SecretStore', 'Env', 'ArmCeilingMinutes')
+$BrokerHandoutFields = @('Backend', 'SecretStore', 'Env', 'Service', 'ArmCeilingMinutes')
+$BrokerHandoutRequired = @('Backend', 'SecretStore', 'ArmCeilingMinutes')
 # `arm::DEFAULT_CEILING_MINUTES`, the ceiling an install whose `broker.conf` names none runs.
 $BrokerHandoutMaxCeiling = 120
 # `config::BUILT_ENV`: the variables the broker builds for every program it starts, which no conf may set.
@@ -1068,7 +1073,7 @@ function Get-BrokerHandoutTable([string]$Backend) {
 function Get-BrokerHandoutPinRefusals([Parameter(Mandatory)]$Pins) {
   $out = [Collections.Generic.List[string]]::new()
   if ($Pins -isnot [Collections.IDictionary]) { $out.Add((Get-BrokerMessage 'handout.entry-not-map')); return ,$out }
-  $missing = @($BrokerHandoutFields | Where-Object { -not $Pins.Contains($_) })
+  $missing = @($BrokerHandoutRequired | Where-Object { -not $Pins.Contains($_) })
   if ($missing.Count) { $out.Add((Get-BrokerMessage 'entry.fields-missing' "$($missing -join ', ')")); return ,$out }
   foreach ($k in $Pins.Keys) { if ($BrokerHandoutFields -cnotcontains $k) { $out.Add((Get-BrokerMessage 'handout.field-unknown' "$k")) } }
   $b = $Pins.Backend
@@ -1091,10 +1096,17 @@ function Get-BrokerHandoutPinRefusals([Parameter(Mandatory)]$Pins) {
     $same = @($BrokerHandouts | Where-Object { "$($_.SecretStore)".ToUpperInvariant() -ceq $upper })
     if ($same.Count -gt 1) { $out.Add((Get-BrokerMessage 'handout.store-shared' "$s")) }
   }
-  $e = "$($Pins.Env)"
-  if ($e -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add((Get-BrokerMessage 'handout.env-invalid' "$e")) }
-  elseif ($BrokerBuiltEnv -contains $e.ToUpperInvariant()) { $out.Add((Get-BrokerMessage 'handout.env-reserved' "$e")) }
   $c = $Pins.ArmCeilingMinutes
+  if ($Pins.Contains('Env') -eq $Pins.Contains('Service')) { $out.Add((Get-BrokerMessage 'handout.receiver')) }
+  elseif ($Pins.Contains('Env')) {
+    $e = "$($Pins.Env)"
+    if ($e -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z') { $out.Add((Get-BrokerMessage 'handout.env-invalid' "$e")) }
+    elseif ($BrokerBuiltEnv -contains $e.ToUpperInvariant()) { $out.Add((Get-BrokerMessage 'handout.env-reserved' "$e")) }
+  } else {
+    $v = "$($Pins.Service)"
+    if ($v -cnotmatch '^[a-z][a-z0-9-]{0,63}\z') { $out.Add((Get-BrokerMessage 'handout.service-invalid' "$v")) }
+    if ($null -ne $c) { $out.Add((Get-BrokerMessage 'handout.service-window' "$v")) }
+  }
   if ($null -ne $c) {
     if (-not ($c -is [int] -or $c -is [long]) -or $c -lt 1 -or $c -gt $BrokerHandoutMaxCeiling) {
       $out.Add((Get-BrokerMessage 'handout.ceiling' "$c" "$BrokerHandoutMaxCeiling"))
@@ -1110,7 +1122,7 @@ function New-BrokerHandoutConf([Parameter(Mandatory)]$Pins) {
     "# $($Pins.Backend) - generated by the install source from its profile entry; change the entry, never this file."
     'kind = handout'
     "secret = $($Pins.SecretStore)"
-    "env = $($Pins.Env)"
+    $(if ($Pins.Contains('Service')) { "service = $($Pins.Service)" } else { "env = $($Pins.Env)" })
   )
   if ($null -ne $Pins.ArmCeilingMinutes) { $lines += 'armed = yes'; $lines += "arm-ceiling-minutes = $($Pins.ArmCeilingMinutes)" }
   ($lines + '') -join "`n"

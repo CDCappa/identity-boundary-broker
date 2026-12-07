@@ -427,7 +427,7 @@ pub struct HandoutConfig {
 pub enum Receiver {
     /// The install's client user; `handout.exe` starts one program with the value in this variable.
     Program { env: String },
-    /// The virtual account of this Windows service alone; `handout.exe --stdout` writes the value to its standard
+    /// The virtual account of this Windows service alone; `handout.exe --name <n> --stdout` writes the value to its standard
     /// output for the service that started it.
     Service { name: String },
 }
