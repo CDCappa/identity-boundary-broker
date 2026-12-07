@@ -1751,6 +1751,10 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
     let mut nonce: Option<String> = None;
     let mut header_sent = false;
     let outcome = (|| -> Result<(), String> {
+        // WIP: a service conf is parsed but not served yet; its pipe, SID check and stdout header come next.
+        let config::Receiver::Program { env } = &h.cfg.receiver else {
+            return Err("a service hand-out is not served by this build".into());
+        };
         // The pipe's DACL already admits only the client user and SYSTEM; this names the refusal in a row.
         let user = pipe_client_user(pipe)?;
         if unsafe { EqualSid(user.as_ptr() as *mut c_void, ctx.client.as_ptr() as *mut c_void) } == 0 {
@@ -1784,7 +1788,7 @@ fn handle_handout(h: &Handout, pipe: &ServerPipe, stop: HANDLE, log: &Log, ctx: 
             if value.is_empty() || value.len() > handout::VALUE_MAX {
                 return Err(format!("the stored value's length {} is outside 1..={}", value.len(), handout::VALUE_MAX));
             }
-            let header = handout::served_header(&h.cfg.env, value.len());
+            let header = handout::served_header(env, value.len());
             match pipe.write_all(header.as_bytes(), stop) {
                 Ok(true) => {}
                 Ok(false) => return Err("the service stopped before the value was sent".to_string()),

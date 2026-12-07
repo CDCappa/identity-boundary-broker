@@ -403,18 +403,47 @@ pub const HANDOUT_KIND: &str = "handout";
 /// arm-ceiling-minutes = 15      # required with `armed = yes`: the longest window that arm may open
 /// ```
 ///
+/// or, for a Windows service that reads the value at its own start:
+///
+/// ```text
+/// kind = handout
+/// secret = STORED_NAME
+/// service = some-service        # the service whose virtual account `NT SERVICE\some-service` alone may ask
+/// ```
+///
 /// The conf is the signed policy: a stored name is handed out only when one `kind = handout` conf names it, and the
-/// variable comes from here, never from the caller.
+/// variable, or the service, comes from here, never from the caller. A service conf takes no `env` and no window: the
+/// value goes to the client's standard output, read by the service that started it, and a service restarts unattended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoutConfig {
     pub store: String,
-    pub env: String,
+    pub receiver: Receiver,
     /// `Some(ceiling in minutes)` when the value is handed out only inside an arm window.
     pub arm_ceiling_minutes: Option<u64>,
 }
 
+/// Who may ask for a hand-out, and how the value reaches the program that uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Receiver {
+    /// The install's client user; `handout.exe` starts one program with the value in this variable.
+    Program { env: String },
+    /// The virtual account of this Windows service alone; `handout.exe --stdout` writes the value to its standard
+    /// output for the service that started it.
+    Service { name: String },
+}
+
+/// A service name a `service =` line may give: lowercase letters, digits and dashes, starting with a letter, at most
+/// 64 characters. Narrower than Windows allows on purpose, so the name needs no quoting anywhere it is written.
+pub fn is_service_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
 pub fn parse_handout(text: &str) -> Result<HandoutConfig, String> {
-    let (mut kind, mut store, mut env, mut armed, mut ceiling) = (false, None, None, None, None);
+    let (mut kind, mut store, mut env, mut service, mut armed, mut ceiling) = (false, None, None, None, None, None);
     for (n, kv) in lines(text) {
         let (k, v) = kv?;
         match k {
@@ -442,6 +471,15 @@ pub fn parse_handout(text: &str) -> Result<HandoutConfig, String> {
                 }
                 env = Some(v.to_string());
             }
+            "service" => {
+                if service.is_some() {
+                    return Err(format!("line {n}: service given twice"));
+                }
+                if !is_service_name(v) {
+                    return Err(format!("line {n}: `{v}` is not a service name (lowercase letters, digits and dashes)"));
+                }
+                service = Some(v.to_string());
+            }
             "armed" => {
                 if armed.is_some() || v != "yes" {
                     return Err(format!("line {n}: armed is given once, as yes"));
@@ -461,14 +499,25 @@ pub fn parse_handout(text: &str) -> Result<HandoutConfig, String> {
         return Err(format!("kind = {HANDOUT_KIND} is missing"));
     }
     let store = store.ok_or("secret is missing")?;
-    let env = env.ok_or("env is missing")?;
     let arm_ceiling_minutes = match (armed, ceiling) {
         (Some(()), Some(c)) => Some(c),
         (Some(()), None) => return Err("armed = yes needs arm-ceiling-minutes".into()),
         (None, Some(_)) => return Err("arm-ceiling-minutes without armed = yes arms nothing".into()),
         (None, None) => None,
     };
-    Ok(HandoutConfig { store, env, arm_ceiling_minutes })
+    let receiver = match (env, service) {
+        (Some(env), None) => Receiver::Program { env },
+        (None, Some(name)) => {
+            // A service restarts by itself at any hour, so a window an operator must open would stop it.
+            if arm_ceiling_minutes.is_some() {
+                return Err("a service conf has no arm window: the service restarts unattended".into());
+            }
+            Receiver::Service { name }
+        }
+        (Some(_), Some(_)) => return Err("a conf names env or service, never both".into()),
+        (None, None) => return Err("env is missing".into()),
+    };
+    Ok(HandoutConfig { store, receiver, arm_ceiling_minutes })
 }
 
 /// The `kind` a backend file declares, or `None` when it has no `kind` line (an MCP backend).
@@ -1177,7 +1226,28 @@ mod ssh_agent_tests {
     #[test]
     fn a_handout_conf_names_one_secret_one_variable_and_an_optional_window() {
         let plain = parse_handout("kind = handout\nsecret = DB_PASSWORD\nenv = PGPASSWORD\n").unwrap();
-        assert_eq!(plain, HandoutConfig { store: "DB_PASSWORD".into(), env: "PGPASSWORD".into(), arm_ceiling_minutes: None });
+        assert_eq!(
+            plain,
+            HandoutConfig {
+                store: "DB_PASSWORD".into(),
+                receiver: Receiver::Program { env: "PGPASSWORD".into() },
+                arm_ceiling_minutes: None
+            }
+        );
+        let service = parse_handout("kind = handout\nsecret = BOT_TOKEN\nservice = some-bot\n").unwrap();
+        assert_eq!(service.receiver, Receiver::Service { name: "some-bot".into() });
+        assert_eq!(service.arm_ceiling_minutes, None);
+        for (text, why) in [
+            ("kind = handout\nsecret = S\nservice = some-bot\nenv = V\n", "never both"),
+            ("kind = handout\nsecret = S\nservice = some-bot\narmed = yes\narm-ceiling-minutes = 15\n", "no arm window"),
+            ("kind = handout\nsecret = S\nservice = Some-Bot\n", "not a service name"),
+            ("kind = handout\nsecret = S\nservice = 1bot\n", "not a service name"),
+            ("kind = handout\nsecret = S\nservice = NT SERVICE\\bot\n", "not a service name"),
+            ("kind = handout\nsecret = S\nservice = a\nservice = b\n", "service given twice"),
+        ] {
+            let e = parse_handout(text).err().unwrap_or_else(|| panic!("accepted:\n{text}"));
+            assert!(e.contains(why), "{text}: {e}");
+        }
         let armed =
             parse_handout("kind = handout\nsecret = GH_TOKEN_STORE\nenv = GH_TOKEN\narmed = yes\narm-ceiling-minutes = 15\n")
                 .unwrap();
