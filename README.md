@@ -24,8 +24,8 @@ signs only for the hosts pinned in its configuration.
    Get-FileHash -Algorithm SHA256 .\identity-boundary-broker-<version>-win-x64.zip
    ```
 
-   The hash that the command prints must match the one on the page. PowerShell prints it in capital letters, so the
-   case of the letters does not matter. If the two hashes differ, delete the file and download it again. Then extract
+   The hash that the command prints must match the one on the page. PowerShell prints the hash in capital letters.
+   Compare the letters and ignore their case. If the two hashes differ, delete the file and download it again. Then extract
    the zip. The `SHA256SUMS` file inside it lists every file of the release, for your own checks.
 
 2. **Run the setup in an administrator console.** Open PowerShell with "Run as administrator", go to the extracted
@@ -69,7 +69,8 @@ The release carries one ssh-agent backend, `github-ssh`. On its first start, the
 it. The private key never leaves the service. The service signs only for a server that presents GitHub's published
 host key.
 
-1. **Print the public key.** In an administrator console, run:
+1. **Print the public key.** The setup prints it at the end of the install. To print it again, run this command in an
+   administrator console:
 
    ```
    & "C:\Program Files\identity-boundary-broker\broker.exe" ssh-key show --backend github-ssh
@@ -89,8 +90,10 @@ host key.
      IdentityAgent //./pipe/identity-boundary-broker/github-ssh
    ```
 
-4. **Make git use the OpenSSH client built into Windows.** Git for Windows ships its own SSH client, which does not use this pipe.
-   In an ordinary console, run:
+4. **Make git use the OpenSSH client built into Windows.** Git for Windows ships its own SSH client, which does not use the
+   broker's pipe. Windows 11 installs the OpenSSH client by default. If `C:\Windows\System32\OpenSSH\ssh.exe` does not
+   exist, open **Settings**, then **System**, then **Optional features**, and add **OpenSSH Client**. Then, in an
+   ordinary console, run:
 
    ```
    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe
@@ -115,8 +118,8 @@ Then print the new public key as in step 1, add it on GitHub, and delete the old
 ## Add an MCP server that takes an API key
 
 A release can carry MCP servers that need an API key. These servers form the reviewed list, and their code was reviewed
-for that release. The releases published on GitHub carry no reviewed list yet. For now, add your servers as the next
-section, "Add an MCP server outside the reviewed list", describes.
+for that release. The releases published on GitHub carry no reviewed list yet. For now, add your servers as described in
+the next section, "Add an MCP server outside the reviewed list".
 
 When a release carries a reviewed list, the setup prompts you about each server at the end of the install. You can also
 add one later.
