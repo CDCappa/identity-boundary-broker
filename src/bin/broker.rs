@@ -390,9 +390,10 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
             report(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR, 1);
         }
     }
-    // Sessions hold nothing that outlives them. The process ends here, and the job object it belongs to ends every
-    // backend with it.
-    std::process::exit(0);
+    // Sessions hold nothing that outlives them. Returning lets StartServiceCtrlDispatcherW return in `main` once the
+    // dispatcher thread has answered the service manager's STOP. Exiting the process here instead raced that answer,
+    // and the stopper then got ERROR_BROKEN_PIPE for a stop that had worked. The process ends when `main` returns, and
+    // the job object it belongs to ends every backend with it.
 }
 
 struct Running {

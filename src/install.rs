@@ -40,7 +40,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_DOES_NOT_EXIST,
+    GetLastError, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_DOES_NOT_EXIST,
     ERROR_SERVICE_NOT_ACTIVE, ERROR_SHARING_VIOLATION,
 };
 use windows_sys::Win32::Security::{
@@ -1051,13 +1051,7 @@ fn delete_service() -> Result<(), String> {
     let Some(service) = open_service(&scm, SERVICE_ALL_ACCESS)? else {
         return Err("it does not exist".into());
     };
-    let mut s: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-    if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut s) } == 0 {
-        let e = unsafe { GetLastError() };
-        if e != ERROR_SERVICE_NOT_ACTIVE {
-            return Err(format!("cannot stop it (error {e})"));
-        }
-    }
+    request_stop(&service).map_err(|e| format!("cannot stop it (error {e})"))?;
     let s = wait_for(&service, SERVICE_STOPPED)?;
     if s.dwCurrentState != SERVICE_STOPPED {
         return Err(format!("it did not stop (state {})", s.dwCurrentState));
@@ -1759,14 +1753,23 @@ pub fn write_incoming_secret(name: &str, value: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_and_wait(service: &Sc) -> Result<(), String> {
+/// Sends STOP to the service. The caller then waits for SERVICE_STOPPED, and that wait is what confirms the stop, so
+/// two failures of the send are not errors: the service was not running (ERROR_SERVICE_NOT_ACTIVE), or its process
+/// ended before it answered (ERROR_BROKEN_PIPE, the service manager's pipe to the process closed). A service that
+/// reports SERVICE_STOPPED and exits at once can produce the second, and the process is gone either way.
+fn request_stop(service: &Sc) -> Result<(), u32> {
     let mut s: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut s) } == 0 {
         let e = unsafe { GetLastError() };
-        if e != ERROR_SERVICE_NOT_ACTIVE {
-            return Err(format!("cannot stop the service (error {e})"));
+        if e != ERROR_SERVICE_NOT_ACTIVE && e != ERROR_BROKEN_PIPE {
+            return Err(e);
         }
     }
+    Ok(())
+}
+
+fn stop_and_wait(service: &Sc) -> Result<(), String> {
+    request_stop(service).map_err(|e| format!("cannot stop the service (error {e})"))?;
     let s = wait_for(service, SERVICE_STOPPED)?;
     if s.dwCurrentState != SERVICE_STOPPED {
         return Err(format!("the service did not stop (state {})", s.dwCurrentState));
