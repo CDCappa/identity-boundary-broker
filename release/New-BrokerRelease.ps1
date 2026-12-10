@@ -1,8 +1,8 @@
 # New-BrokerRelease.ps1
 # Builds the public release zip of the broker from ONE committed ref (a version tag, or a full commit for a test build).
 #
-# The ref is exported with `git archive` into a new folder and built there, so nothing uncommitted reaches a released
-# binary, and the README, SECURITY.md and LICENSE in the zip are the ref's own.
+# The ref's tree is exported into a new folder and built there, so nothing uncommitted reaches a released binary, and
+# the README, SECURITY.md and LICENSE in the zip are the ref's own.
 #
 # What the zip carries:
 #   - broker.exe, relay.exe and handout.exe, built together in one target folder;
@@ -22,9 +22,16 @@
 # cargo reads `.cargo\config.toml` (the DLL-planting link flag) only from a working folder inside the tree.
 #
 # Nothing of the calling account reaches the build:
-#   - Every variable whose name starts with CARGO_ or RUSTC, and RUSTFLAGS and RUSTDOCFLAGS, is removed from each child.
-#     Those names choose the compiler, a wrapper around it, the linker and the flags. RUSTC is then set to the rustc.exe
-#     beside the pinned cargo, so the compiler is found by path and not by PATH.
+#   - Every git and cargo child starts from an EMPTY environment and gets only the variables $BaseEnv names, each with
+#     its reason, plus the cargo variables. A list of names to remove would miss the next one: rustc's MSVC discovery
+#     alone reads VCINSTALLDIR, and with it set runs the first link.exe on PATH. The values come from the system's own
+#     folder APIs, never from the caller's variables. RUSTC is the rustc.exe beside the pinned cargo, so the compiler is
+#     found by path and not by PATH.
+#   - The tree cargo builds is byte for byte the tree of the commit the record names. It is not exported with
+#     `git archive`, which runs smudge filters and line-end conversions from configs the user can write, and follows
+#     replace refs. Instead `git cat-file --batch` reads the commit, every tree and every blob, each one is hashed here
+#     and must hash to its own object id, and the blobs are written as read. Every git call takes
+#     --no-replace-objects, so the commit id the record names and the objects read are the same objects.
 #   - CARGO_HOME is a new folder inside -Out. The default, %USERPROFILE%\.cargo, holds a config and unpacked crate
 #     sources that any program of the user can edit, and cargo does not re-check a crate it finds already unpacked.
 #   - Cargo also reads `.cargo\config.toml` from every parent of its working folder, so the run refuses when any parent
@@ -76,30 +83,93 @@ $SshConf = (@(
   ) -join "`n")
 
 $utf8 = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Get-Sha256([string]$Path) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Path))).ToLowerInvariant() }
 
-# Runs a program with its arguments as a list (no shell parsing) and returns its standard output; throws on a non-zero
-# exit with the program's own error text.
-function Invoke-Checked([string]$Program, [string[]]$Arguments, [string]$WorkDir, [hashtable]$Env = @{}) {
+# The whole environment of every child, before the cargo variables are added. Each value comes from a system API.
+$WinDir = [Environment]::GetFolderPath('Windows')
+$BaseEnv = [ordered]@{
+  SystemRoot             = $WinDir                                         # Windows' own DLLs and the TLS stack resolve it
+  windir                 = $WinDir                                         # read by older system components
+  SystemDrive            = [IO.Path]::GetPathRoot($WinDir).TrimEnd('\')   # without it ProgramData resolves empty
+  ProgramData            = [Environment]::GetFolderPath('CommonApplicationData') # where Visual Studio records its installs
+  PATHEXT                = '.COM;.EXE;.BAT;.CMD'                           # git's wrapper starts its programs by bare name
+  NUMBER_OF_PROCESSORS   = [string][Environment]::ProcessorCount           # cargo's default number of parallel jobs
+  PROCESSOR_ARCHITECTURE = 'AMD64'                                         # the MSVC discovery picks the host tools by it
+  PATH                   = "$([Environment]::SystemDirectory);$WinDir;$(Split-Path -Parent $Cargo)"
+}
+
+# Starts a program with its arguments as a list (no shell parsing) and ONLY the variables of $BaseEnv and $Env: a variable
+# left from the caller's console would change what is compiled, how, or what ibb-setup embeds, without appearing in the
+# command. Returns the started process.
+function Start-Clean([string]$Program, [string[]]$Arguments, [string]$WorkDir, [hashtable]$Env, [bool]$Stdin) {
   $psi = [Diagnostics.ProcessStartInfo]::new($Program)
   foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
   $psi.WorkingDirectory = $WorkDir
   $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $Stdin
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
-  # A release build reads only the variables set here: one left in the caller's console would change what is compiled,
-  # how, or what ibb-setup embeds, without appearing in the command. Windows variable names ignore case, and so does -match.
-  foreach ($v in @($psi.Environment.Keys)) {
-    if ($v -match '^(CARGO_|RUSTC|IBB_RELEASE_)' -or $v -in 'RUSTFLAGS', 'RUSTDOCFLAGS') { [void]$psi.Environment.Remove($v) }
-  }
+  $psi.StandardOutputEncoding = $utf8
+  $psi.Environment.Clear()
+  foreach ($kv in $BaseEnv.GetEnumerator()) { $psi.Environment[$kv.Key] = $kv.Value }
   foreach ($kv in $Env.GetEnumerator()) { $psi.Environment[$kv.Key] = $kv.Value }
-  $p = [Diagnostics.Process]::Start($psi)
+  [Diagnostics.Process]::Start($psi)
+}
+
+# Runs a program through Start-Clean and returns its standard output as text; throws on a non-zero exit with the
+# program's own error text.
+function Invoke-Checked([string]$Program, [string[]]$Arguments, [string]$WorkDir, [hashtable]$Env = @{}) {
+  $p = Start-Clean $Program $Arguments $WorkDir $Env $false
   $errTask = $p.StandardError.ReadToEndAsync()
   $stdout = $p.StandardOutput.ReadToEnd()
   $p.WaitForExit()
   $stderr = $errTask.Result
   if ($p.ExitCode -ne 0) { throw "$Program $($Arguments -join ' ') exited with $($p.ExitCode): $stderr" }
   $stdout
+}
+
+# Every git call goes through here: no replace refs, so an object id names that object and no other.
+function Invoke-Git([string[]]$Arguments) { Invoke-Checked $Git (@('--no-replace-objects', '-C', $Repo) + $Arguments) $Repo }
+
+# Reads objects with `git cat-file --batch`, which applies no filter and no conversion, and returns a dictionary of
+# object id -> @{ Type; Bytes }. Each object must exist, be of the expected type, and hash to its own id.
+function Read-GitObjects([string[]]$Ids, [string]$ExpectType) {
+  $p = Start-Clean $Git @('--no-replace-objects', '-C', $Repo, 'cat-file', '--batch') $Repo @{} $true
+  $errTask = $p.StandardError.ReadToEndAsync()
+  $buffer = [IO.MemoryStream]::new()
+  $copyTask = $p.StandardOutput.BaseStream.CopyToAsync($buffer)
+  $p.StandardInput.Write(($Ids -join "`n") + "`n")
+  $p.StandardInput.Close()
+  $copyTask.Wait()
+  $p.WaitForExit()
+  if ($p.ExitCode -ne 0) { throw "git cat-file --batch exited with $($p.ExitCode): $($errTask.Result)" }
+  $data = $buffer.ToArray()
+  $objects = @{}
+  $at = 0
+  foreach ($id in $Ids) {
+    $nl = [Array]::IndexOf($data, [byte]10, $at)
+    if ($nl -lt 0) { throw "git cat-file --batch ended before $id" }
+    $header = [Text.Encoding]::ASCII.GetString($data, $at, $nl - $at)
+    $m = [regex]::Match($header, '^([0-9a-f]{40}) (blob|tree|commit|tag) (\d+)\z')
+    if (-not $m.Success -or $m.Groups[1].Value -cne $id) { throw "git cat-file --batch answered '$header' for $id" }
+    $type = $m.Groups[2].Value
+    if ($type -cne $ExpectType) { throw "object $id is a $type, and a $ExpectType was expected" }
+    $size = [int]$m.Groups[3].Value
+    if ($nl + 1 + $size -gt $data.Length) { throw "git cat-file --batch ended inside $id" }
+    $bytes = [byte[]]::new($size)
+    [Array]::Copy($data, $nl + 1, $bytes, 0, $size)
+    $at = $nl + 1 + $size + 1
+    # Git's object id is the SHA-1 of "<type> <size>\0" followed by the content.
+    $sha1 = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA1)
+    $sha1.AppendData([Text.Encoding]::ASCII.GetBytes("$type $size`0"))
+    $sha1.AppendData($bytes)
+    $got = [Convert]::ToHexString($sha1.GetHashAndReset()).ToLowerInvariant()
+    $sha1.Dispose()
+    if ($got -cne $id) { throw "object $id does not hash to its id (its content hashes to $got)" }
+    $objects[$id] = @{ Type = $type; Bytes = $bytes }
+  }
+  $objects
 }
 
 # --- Checks, before any build -------------------------------------------------------------------------------------
@@ -123,7 +193,7 @@ $isTag = $Ref -cmatch '^v(\d+)\.(\d+)\.(\d+)\z'
 $isCommit = $Ref -cmatch '^[0-9a-f]{40}\z'
 if (-not ($isTag -or $isCommit)) { throw "-Ref '$Ref' is neither a version tag (v1.2.3) nor a full 40-hex commit" }
 # `^{commit}` peels an annotated tag; a ref that names nothing fails here, before anything is written.
-try { $commit = (Invoke-Checked $Git @('-C', $Repo, 'rev-parse', '--verify', '--quiet', "$Ref^{commit}") $Repo).Trim() }
+try { $commit = (Invoke-Git @('rev-parse', '--verify', '--quiet', "$Ref^{commit}")).Trim() }
 catch { $commit = '' }
 if ($commit -cnotmatch '^[0-9a-f]{40}\z') { throw "-Ref '$Ref' does not name a commit in $Repo" }
 
@@ -142,11 +212,45 @@ foreach ($pair in @(@{ Pin = $NodePin; From = $NodeZip }, @{ Pin = $PythonPin; F
 # --- Export the ref -------------------------------------------------------------------------------------------------
 
 [void][IO.Directory]::CreateDirectory($Out)
-$archive = Join-Path $Out 'source.zip'
 $tree = Join-Path $Out 'source'
-[void](Invoke-Checked $Git @('-C', $Repo, 'archive', '--format=zip', '-o', $archive, $commit) $Repo)
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[IO.Compression.ZipFile]::ExtractToDirectory($archive, $tree)
+[void][IO.Directory]::CreateDirectory($tree)
+
+# The commit, hashed, names its root tree on its first line.
+$commitObject = (Read-GitObjects @($commit) 'commit')[$commit]
+$rootTree = [regex]::Match([Text.Encoding]::UTF8.GetString($commitObject.Bytes), '\Atree ([0-9a-f]{40})\n').Groups[1].Value
+if (-not $rootTree) { throw "commit $commit does not start with a tree line" }
+
+# Every entry under the root tree. Only regular files and folders are accepted: a link or a submodule would make the
+# built tree depend on something outside the commit.
+$entries = @((Invoke-Git @('ls-tree', '-r', '-t', '-z', '--full-tree', $rootTree)).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries))
+$treeIds = [Collections.Generic.List[string]]::new(); $treeIds.Add($rootTree)
+$blobs = [Collections.Generic.List[object]]::new()
+foreach ($e in $entries) {
+  $m = [regex]::Match($e, '^(\d{6}) (blob|tree|commit) ([0-9a-f]{40})\t(.+)\z')
+  if (-not $m.Success) { throw "git ls-tree printed an entry this script cannot read: '$e'" }
+  $mode = $m.Groups[1].Value; $id = $m.Groups[3].Value; $path = $m.Groups[4].Value
+  # Each name must be a plain Windows file name, so that writing it cannot leave the tree or reach a stream or device.
+  foreach ($part in $path.Split('/')) {
+    if ($part -in '', '.', '..' -or $part -ieq '.git' -or $part -match '[\\:*?"<>|\x00-\x1f]' -or $part -match '[ .]\z') {
+      throw "the tree of $Ref holds a path this script will not write: '$path'"
+    }
+  }
+  switch ($mode) {
+    '040000' { $treeIds.Add($id) }
+    { $_ -in '100644', '100755' } { $blobs.Add([pscustomobject]@{ Id = $id; Path = $path }) }
+    default { throw "the tree of $Ref holds '$path' with mode $mode; only regular files are exported" }
+  }
+}
+# The trees are hashed too, so the listing above came from objects that are what their ids say.
+[void](Read-GitObjects $treeIds 'tree')
+$seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($b in $blobs) { if (-not $seen.Add($b.Path)) { throw "the tree of $Ref holds two paths that are one file on Windows: '$($b.Path)'" } }
+$blobObjects = Read-GitObjects @($blobs | ForEach-Object Id | Sort-Object -Unique) 'blob'
+foreach ($b in $blobs) {
+  $to = Join-Path $tree ($b.Path.Replace('/', '\'))
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $to))
+  [IO.File]::WriteAllBytes($to, $blobObjects[$b.Id].Bytes)
+}
 
 if ($isTag) {
   $version = $Ref.Substring(1)
@@ -167,8 +271,11 @@ $release = Join-Path $Out 'release'
 $cargoHome = Join-Path $Out 'cargo-home'
 [void][IO.Directory]::CreateDirectory((Join-Path $release 'backends'))
 [void][IO.Directory]::CreateDirectory($cargoHome)
-# The variables every cargo child gets, after Invoke-Checked removed the caller's.
-$cargoEnv = @{ RUSTC = $Rustc; CARGO_HOME = $cargoHome }
+$buildTemp = Join-Path $Out 'temp'
+[void][IO.Directory]::CreateDirectory($buildTemp)
+# The variables every cargo child gets on top of $BaseEnv. TEMP and TMP point inside -Out, where the linker and the
+# build scripts write their scratch files.
+$cargoEnv = @{ RUSTC = $Rustc; CARGO_HOME = $cargoHome; TEMP = $buildTemp; TMP = $buildTemp }
 function Get-CargoEnv([hashtable]$More = @{}) { $e = $cargoEnv.Clone(); foreach ($kv in $More.GetEnumerator()) { $e[$kv.Key] = $kv.Value }; $e }
 
 [void](Invoke-Checked $Cargo @('fetch', '--locked') $tree (Get-CargoEnv))
