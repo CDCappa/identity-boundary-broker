@@ -18,10 +18,21 @@
 #     embedded in its own image.
 # It carries no Google Workspace backend and no reviewed list: neither has anything a stranger can use yet.
 #
-# Every check runs BEFORE the first cargo call, so a refusal costs no build. Cargo runs from the exported tree, because
+# Every check runs BEFORE anything is written, so a refusal costs no build. Cargo runs from the exported tree, because
 # cargo reads `.cargo\config.toml` (the DLL-planting link flag) only from a working folder inside the tree.
 #
-#   pwsh -NoProfile -File <repo>\release\New-BrokerRelease.ps1 -Ref v0.1.0 -Out <new folder>
+# Nothing of the calling account reaches the build:
+#   - Every variable whose name starts with CARGO_ or RUSTC, and RUSTFLAGS and RUSTDOCFLAGS, is removed from each child.
+#     Those names choose the compiler, a wrapper around it, the linker and the flags. RUSTC is then set to the rustc.exe
+#     beside the pinned cargo, so the compiler is found by path and not by PATH.
+#   - CARGO_HOME is a new folder inside -Out. The default, %USERPROFILE%\.cargo, holds a config and unpacked crate
+#     sources that any program of the user can edit, and cargo does not re-check a crate it finds already unpacked.
+#   - Cargo also reads `.cargo\config.toml` from every parent of its working folder, so the run refuses when any parent
+#     of -Out holds a `.cargo`. -Out therefore cannot be inside the user profile, whose root holds the default one.
+#   - The crates are downloaded in this run by `cargo fetch --locked` into the new CARGO_HOME, which checks each one
+#     against the checksum in Cargo.lock. That is the only step that uses the network; both builds run --offline.
+#
+#   pwsh -NoProfile -File <repo>\release\New-BrokerRelease.ps1 -Ref v0.1.0 -Out <new folder outside the profile>
 #     -NodeZip <path to node-v24.22.3-win-x64.zip> -PythonNupkg <path to python.3.13.17.nupkg>
 #
 # Exit 0 with the zip and `release-record.json` in -Out; any refusal throws and leaves -Out for inspection.
@@ -37,7 +48,8 @@ param(
   [Parameter(Mandatory)][string]$PythonNupkg,
   [string]$Repo = (Split-Path -Parent $PSScriptRoot),
   [string]$Cargo = 'C:\Program Files\Rust stable MSVC 1.98\bin\cargo.exe',
-  [string]$Git = 'git'
+  # By absolute path, like cargo, so the program run is not chosen by PATH.
+  [string]$Git = 'C:\Program Files\Git\cmd\git.exe'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -75,10 +87,10 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments, [string]$WorkDir
   $psi.UseShellExecute = $false
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
-  # A release build reads only the variables set here: one left in the caller's console would change what ibb-setup
-  # embeds without appearing in the command.
-  foreach ($v in 'IBB_RELEASE_MANIFEST', 'IBB_RELEASE_BROKER_SHA256', 'IBB_RELEASE_PACKAGES', 'IBB_RELEASE_RUNTIMES', 'CARGO_TARGET_DIR', 'RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS') {
-    [void]$psi.Environment.Remove($v)
+  # A release build reads only the variables set here: one left in the caller's console would change what is compiled,
+  # how, or what ibb-setup embeds, without appearing in the command. Windows variable names ignore case, and so does -match.
+  foreach ($v in @($psi.Environment.Keys)) {
+    if ($v -match '^(CARGO_|RUSTC|IBB_RELEASE_)' -or $v -in 'RUSTFLAGS', 'RUSTDOCFLAGS') { [void]$psi.Environment.Remove($v) }
   }
   foreach ($kv in $Env.GetEnumerator()) { $psi.Environment[$kv.Key] = $kv.Value }
   $p = [Diagnostics.Process]::Start($psi)
@@ -92,8 +104,20 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments, [string]$WorkDir
 
 # --- Checks, before any build -------------------------------------------------------------------------------------
 
+# Resolved once, against the console's location, so the parents checked below are the parents cargo will run under.
+$Out = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Out)
 if (Test-Path -LiteralPath $Out) { throw "$Out already exists; the release is built into a new folder" }
 if (-not (Test-Path -LiteralPath $Cargo -PathType Leaf)) { throw "cargo not found at $Cargo" }
+$Rustc = Join-Path (Split-Path -Parent $Cargo) 'rustc.exe'
+if (-not (Test-Path -LiteralPath $Rustc -PathType Leaf)) { throw "rustc not found beside the pinned cargo, at $Rustc" }
+if (-not [IO.Path]::IsPathFullyQualified($Git) -or -not (Test-Path -LiteralPath $Git -PathType Leaf)) { throw "-Git must be the absolute path of git.exe; got '$Git'" }
+
+# Cargo merges `.cargo\config.toml` from its working folder and every parent up to the drive root. The tree's own config
+# is the only one this build may read, so a `.cargo` of any kind above -Out refuses.
+for ($dir = [IO.Path]::GetDirectoryName($Out); $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
+  $found = Join-Path $dir '.cargo'
+  if (Test-Path -LiteralPath $found) { throw "$found exists above -Out; cargo would read its config, so build in a folder with no .cargo above it" }
+}
 
 $isTag = $Ref -cmatch '^v(\d+)\.(\d+)\.(\d+)\z'
 $isCommit = $Ref -cmatch '^[0-9a-f]{40}\z'
@@ -140,9 +164,15 @@ foreach ($f in 'README.md', 'SECURITY.md', 'LICENSE', '.cargo\config.toml', 'Car
 $binTarget = Join-Path $Out 'target-bins'
 $setupTarget = Join-Path $Out 'target-setup'
 $release = Join-Path $Out 'release'
+$cargoHome = Join-Path $Out 'cargo-home'
 [void][IO.Directory]::CreateDirectory((Join-Path $release 'backends'))
+[void][IO.Directory]::CreateDirectory($cargoHome)
+# The variables every cargo child gets, after Invoke-Checked removed the caller's.
+$cargoEnv = @{ RUSTC = $Rustc; CARGO_HOME = $cargoHome }
+function Get-CargoEnv([hashtable]$More = @{}) { $e = $cargoEnv.Clone(); foreach ($kv in $More.GetEnumerator()) { $e[$kv.Key] = $kv.Value }; $e }
 
-[void](Invoke-Checked $Cargo @('build', '--release', '--locked', '--offline', '--bin', 'broker', '--bin', 'relay', '--bin', 'handout') $tree @{ CARGO_TARGET_DIR = $binTarget })
+[void](Invoke-Checked $Cargo @('fetch', '--locked') $tree (Get-CargoEnv))
+[void](Invoke-Checked $Cargo @('build', '--release', '--locked', '--offline', '--bin', 'broker', '--bin', 'relay', '--bin', 'handout') $tree (Get-CargoEnv @{ CARGO_TARGET_DIR = $binTarget }))
 foreach ($b in 'broker.exe', 'relay.exe', 'handout.exe') {
   Copy-Item -LiteralPath (Join-Path $binTarget "release\$b") -Destination $release
 }
@@ -184,10 +214,10 @@ $runtimesPath = Join-Path $Out 'runtimes.txt'
 [IO.File]::WriteAllText($runtimesPath, (($runtimeLines + '') -join "`n"), $utf8)
 
 $brokerSha = Get-Sha256 (Join-Path $release 'broker.exe')
-[void](Invoke-Checked $Cargo @('build', '--release', '--locked', '--offline', '--bin', 'ibb-setup') $tree @{
-    CARGO_TARGET_DIR = $setupTarget; IBB_RELEASE_MANIFEST = $manifestPath; IBB_RELEASE_BROKER_SHA256 = $brokerSha
-    IBB_RELEASE_RUNTIMES = $runtimesPath
-  })
+[void](Invoke-Checked $Cargo @('build', '--release', '--locked', '--offline', '--bin', 'ibb-setup') $tree (Get-CargoEnv @{
+      CARGO_TARGET_DIR = $setupTarget; IBB_RELEASE_MANIFEST = $manifestPath; IBB_RELEASE_BROKER_SHA256 = $brokerSha
+      IBB_RELEASE_RUNTIMES = $runtimesPath
+    }))
 Copy-Item -LiteralPath (Join-Path $setupTarget 'release\ibb-setup.exe') -Destination $release
 if ((Get-Sha256 (Join-Path $release 'broker.exe')) -cne $brokerSha) { throw 'broker.exe changed after its digest went into ibb-setup' }
 
