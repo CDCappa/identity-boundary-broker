@@ -645,10 +645,10 @@ function Assert-ChainCopy([string]$Name, [hashtable]$Pins, [string[]]$Expect) {
 }
 # The control: a copy at its pin passes with nothing installed to compare it with.
 Assert-ChainCopy 'chain-copy-at-its-pin-passes'    @{ $tg = $servingSha } @()
-Assert-ChainCopy 'chain-copy-off-its-pin'   @{ $tg = ('0' * 64) } @('differs from the signed base', 'differs from the generated one')
-Assert-ChainCopy 'chain-base-does-not-pin-it'         @{ 'backends\other.conf' = $servingSha } @('the signed base does not pin it', 'differs from the generated one')
+Assert-ChainCopy 'chain-copy-off-its-pin'   @{ $tg = ('0' * 64) } @('differs from the given base', 'differs from the generated one')
+Assert-ChainCopy 'chain-base-does-not-pin-it'         @{ 'backends\other.conf' = $servingSha } @('the given base does not pin it', 'differs from the generated one')
 
-# The base itself: its SHA256SUMS must hash to the signed digest, and the copy must hold exactly its pinned files.
+# The base itself: its SHA256SUMS must hash to the given digest, and the copy must hold exactly its pinned files.
 $baseDir = Join-Path $scratch 'chain-base'
 $baseFiles = [ordered]@{ 'backends\one.conf' = "program = x`n"; 'backends\one\app.txt' = 'app'; 'relay.exe' = 'r' }
 foreach ($k in $baseFiles.Keys) {
@@ -667,7 +667,7 @@ function Write-ChainCell([string]$Name, [bool]$Ok, [string]$Text) {
 $basePins = Read-BrokerSourceBasePins $baseDir $baseSha
 Write-ChainCell 'chain-signed-base-is-read' ($basePins.Count -eq 2 -and -not $basePins.ContainsKey('relay.exe')) "$($basePins.Count) pins of backends\"
 $err = try { [void](Read-BrokerSourceBasePins $baseDir ('0' * 64)); '' } catch { "$_" }
-Write-ChainCell 'chain-base-other-digest-is-refused' ($err -like '*is not the signed one*') $err
+Write-ChainCell 'chain-base-other-digest-is-refused' ($err -like '*is not the one given by -FromSourceSha256*') $err
 # The copy, judged as the generator judges it: equal, one byte changed, a file more, a file less, a link.
 $copyDir = Join-Path $scratch 'chain-copy'
 function Reset-ChainCopy {
@@ -679,15 +679,15 @@ $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
 Write-ChainCell 'chain-copy-equal-passes' ($x.Count -eq 0) ($x -join ' | ')
 [IO.File]::WriteAllText((Join-Path $copyDir 'backends\one.conf'), "program = y`n", $utf8)
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'chain-one-byte-changed-is-refused' (($x -join ' | ') -like '*one.conf: has*the signed base pins it*') ($x -join ' | ')
+Write-ChainCell 'chain-one-byte-changed-is-refused' (($x -join ' | ') -like '*one.conf: has*the given base pins it*') ($x -join ' | ')
 Reset-ChainCopy
 [IO.File]::WriteAllText((Join-Path $copyDir 'backends\two.conf'), "program = x`n", $utf8)
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'chain-file-extra-is-refused' (($x -join ' | ') -like '*two.conf: the signed base does not pin it*') ($x -join ' | ')
+Write-ChainCell 'chain-file-extra-is-refused' (($x -join ' | ') -like '*two.conf: the given base does not pin it*') ($x -join ' | ')
 Reset-ChainCopy
 Remove-Item -LiteralPath (Join-Path $copyDir 'backends\one\app.txt')
 $x = @(Get-BrokerCopyBaseRefusals $copyDir $basePins)
-Write-ChainCell 'chain-file-missing-is-refused' (($x -join ' | ') -like '*app.txt: the signed base pins it and the copy does not have it*') ($x -join ' | ')
+Write-ChainCell 'chain-file-missing-is-refused' (($x -join ' | ') -like '*app.txt: the given base pins it and the copy does not have it*') ($x -join ' | ')
 Reset-ChainCopy
 [void][IO.Directory]::CreateDirectory((Join-Path $scratch 'outside'))
 New-Item -ItemType Junction -Path (Join-Path $copyDir 'backends\link') -Target (Join-Path $scratch 'outside') | Out-Null
@@ -733,7 +733,7 @@ Remove-Item -LiteralPath (Join-Path $inst 'backends\a\x.txt')
 Assert-Chain 'chain-installed-without-a-file'   $goodChain 'link 1: backends\a\x.txt: is in the other backends of link 1 and not in the installed tree'
 New-ChainTree $inst $instFiles
 # The links themselves: a wrong digest, a link built on the wrong tree, a declared backend the link does not carry.
-Assert-Chain 'chain-wrong-digest'          @([pscustomobject]@{ Source = $l1; Sha256 = ('0' * 64); Backend = 'b' }) 'the base is not the signed one'
+Assert-Chain 'chain-wrong-digest'          @([pscustomobject]@{ Source = $l1; Sha256 = ('0' * 64); Backend = 'b' }) 'the base is not the one given by -FromSourceSha256'
 $l2bad = Join-Path $chainRoot 'link-2-bad'
 $l2badFiles = [ordered]@{ 'relay.exe' = 'r'; 'backends\a.conf' = "program = a`n"; 'backends\a\x.txt' = 'x'; 'backends\b.conf' = "program = b`n"; 'backends\c.conf' = "program = c`n" }
 $l2badSha = New-ChainTree $l2bad $l2badFiles -WithManifest
@@ -1268,12 +1268,16 @@ Write-Cell 'messages-calls-control' ($ctlBad.Count -eq 2) ($ctlBad -join ' | ')
 Write-Cell 'messages-english-by-default' ((Get-BrokerMessage 'profile.key-missing' 'p' 'k') -ceq "p: the profile does not declare 'k'") (Get-BrokerMessage 'profile.key-missing' 'p' 'k')
 $once = Get-BrokerMessage 'table.mode-unexpected' '{1}' 'x' 'y'
 Write-Cell 'messages-argument-is-not-a-template' ($once -ceq "{1}: 'x' has an unexpected mode 'y'") $once
-# The chain report names the base by the digest the caller gave, which is all the generator knows: it never reads a
-# signature, so its text must not say the base is signed. Its control is the old wording, which the same test refuses.
-$baseText = Get-BrokerMessage 'report.base' 'p' 'd'
+# The scripts know a base or a tool only by the digest the caller gave, and they never read a signature, so no text of
+# the table may call anything signed. A key that states a requirement on the caller would be listed by name here; none
+# needs it today. Its control is the old wording of `report.base`, which the same test refuses.
 $saysSigned = { param($t) $t -match '(?i)\bsigned\b' }
-Write-Cell 'report-base-claims-no-signature' (-not (& $saysSigned $baseText) -and $baseText.Contains('-FromSourceSha256')) $baseText
-Write-Cell 'report-base-claims-no-signature-control' (& $saysSigned 'BASE: ... (the previous source of the chain, signed);') 'the old wording is caught'
+$signedAllowed = @()
+$signedKeys = @($BrokerMessagesEn.Keys | Where-Object { $_ -notin $signedAllowed -and (& $saysSigned $BrokerMessagesEn[$_]) })
+Write-Cell 'messages-claim-no-signature' ($signedKeys.Count -eq 0 -and $BrokerMessagesEn.Count -gt 0) $(if ($signedKeys.Count) { $signedKeys -join ', ' } else { "$($BrokerMessagesEn.Count) texts, none says signed" })
+Write-Cell 'messages-claim-no-signature-control' (& $saysSigned 'BASE: ... (the previous source of the chain, signed);') 'the old wording is caught'
+$baseText = Get-BrokerMessage 'report.base' 'p' 'd'
+Write-Cell 'report-base-names-the-given-digest' ($baseText.Contains('-FromSourceSha256')) $baseText
 $msg = $null; try { [void](Get-BrokerMessage 'profile.key-missing' 'p') } catch { $msg = $_.Exception.Message }
 Write-Cell 'messages-wrong-arity-refused' ($null -ne $msg -and $msg -ceq (Get-BrokerMessage 'messages.argument-count' 'profile.key-missing' '2' '1')) "$msg"
 $msg = $null; try { [void](Get-BrokerMessage 'example.no-such-id') } catch { $msg = $_.Exception.Message }
