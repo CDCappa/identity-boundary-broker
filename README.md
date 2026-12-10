@@ -17,16 +17,16 @@ signs only for the hosts pinned in its configuration.
 
 ## Install
 
-1. **Check the setup's hash first.** The release page shows the SHA-256 of `ibb-setup.exe`. Get that value from
-   the page, never from a file inside the zip. In PowerShell, run this command from the folder where you extracted the
-   release:
+1. **Check the download, then extract it.** On the release page, GitHub shows a SHA-256 hash beside each file of the
+   release. In PowerShell, run this command from the folder where you saved the zip:
 
    ```
-   Get-FileHash -Algorithm SHA256 .\ibb-setup.exe
+   Get-FileHash -Algorithm SHA256 .\identity-boundary-broker-<version>-win-x64.zip
    ```
 
-   The value must equal the published one, letter for letter. If it does not, stop. The file is not the one that was
-   released.
+   The hash that the command prints must match the one on the page. PowerShell prints it in capital letters, so the
+   case of the letters does not matter. If the two hashes differ, delete the file and download it again. Then extract
+   the zip. The `SHA256SUMS` file inside it lists every file of the release, for your own checks.
 
 2. **Run the setup in an administrator console.** Open PowerShell with "Run as administrator", go to the extracted
    folder, and run:
@@ -63,11 +63,63 @@ Then open Claude Code and check the server with `/mcp`.
 
 The relay refuses to run from an elevated console. A session connects as your normal account, or not at all.
 
+## Use the broker's SSH key with GitHub
+
+The release carries one ssh-agent backend, `github-ssh`. On its first start, the service generates an Ed25519 key for
+it. The private key never leaves the service. The service signs only for a server that presents GitHub's published
+host key.
+
+1. **Print the public key.** In an administrator console, run:
+
+   ```
+   & "C:\Program Files\identity-boundary-broker\broker.exe" ssh-key show --backend github-ssh
+   ```
+
+   The command prints the public key and its fingerprint. The command runs only in an administrator console, because
+   the public key must come from a file that your own programs cannot change.
+
+2. **Add the key on GitHub.** Open **Settings**, then **SSH and GPG keys**, then **New SSH key**, and paste the public
+   key. Check that the fingerprint GitHub shows equals the one the command printed.
+
+3. **Point SSH at the broker.** Add these lines to `%USERPROFILE%\.ssh\config`, and create the file if it does not
+   exist:
+
+   ```
+   Host github.com
+     IdentityAgent //./pipe/identity-boundary-broker/github-ssh
+   ```
+
+4. **Make git use the OpenSSH client built into Windows.** Git for Windows ships its own SSH client, which does not use this pipe.
+   In an ordinary console, run:
+
+   ```
+   git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe
+   ```
+
+5. **Check the connection** in an ordinary console:
+
+   ```
+   C:\Windows\System32\OpenSSH\ssh.exe -T git@github.com
+   ```
+
+   GitHub answers with a greeting that includes your user name.
+
+To replace the key, run this command in an administrator console:
+
+```
+& "C:\Program Files\identity-boundary-broker\broker.exe" ssh-key regenerate --backend github-ssh --key GITHUB_SSH_KEY
+```
+
+Then print the new public key as in step 1, add it on GitHub, and delete the old key there.
+
 ## Add an MCP server that takes an API key
 
-A release can carry MCP servers that need an API key. These servers form the reviewed list. Their code was reviewed for
-this release. You add each one separately, after the install. At the end of the install, the setup prompts you about each one.
-You can also add one later.
+A release can carry MCP servers that need an API key. These servers form the reviewed list, and their code was reviewed
+for that release. The releases published on GitHub carry no reviewed list yet. For now, add your servers as the next
+section, "Add an MCP server outside the reviewed list", describes.
+
+When a release carries a reviewed list, the setup prompts you about each server at the end of the install. You can also
+add one later.
 
 1. In an administrator console, go to the extracted release folder and list what the release carries:
 
@@ -220,8 +272,8 @@ the program runs.
 
 ### Give a stored value to a Windows service
 
-A service that runs under its own virtual account can read a value that the user's processes never reach. Its conf names
-the service instead of a variable:
+A service that runs under its own virtual account can read a value that the user's processes never reach. Its conf holds
+the name of the service instead of the name of a variable:
 
 ```
 kind = handout
@@ -241,7 +293,7 @@ handout.exe --name <conf name> --stdout
 - `handout.exe` checks that the broker's service owns the pipe before it sends anything, as in program mode. It writes
   the value once to its standard output, with no newline, and exits with code 0. It exits with code 2 and writes
   nothing to standard output when it or the broker refuses, and when its standard output is a console.
-- A conf names `env` or `service`, never both, and a `service` conf takes no `armed` window: a service restarts
+- A conf sets `env` or `service`, never both. A `service` conf takes no `armed` window, because a service restarts
   unattended. Each mode of `handout.exe` refuses the other kind of conf.
 - The log line of a request reports `<stdout>` as the program.
 - The service's name is lowercase letters, digits and dashes, starts with a letter, and is at most 64 characters.
@@ -260,7 +312,7 @@ In an administrator console, run this command from the extracted release folder:
 
 Type `yes` to confirm. The uninstall deletes the service, the install folder and the state folder, including the
 secrets. Before you uninstall, go to each provider and revoke the grants the broker held there, such as an OAuth app's
-access or a deploy key. Deleting the local copy does not revoke them.
+access, a deploy key, or the SSH key you added on GitHub. Deleting the local copy does not revoke them.
 
 Windows can keep the service's profile folder in use until the next restart. In that case, the uninstall shows that the
 folder is still in use. After a restart, run the same command again to delete the profile folder.

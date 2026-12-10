@@ -1,11 +1,11 @@
 # Security
 
-identity-boundary-broker is a security tool, so this page states what it protects, what it does not, and how to report
+identity-boundary-broker is a security tool, so this page describes what it protects, what it does not, and how to report
 a problem.
 
 ## Report a vulnerability
 
-Report it privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**. Do not
+Report it privately through GitHub. Open the repository's **Security** tab and choose **Report a vulnerability**. Do not
 open a public issue for it. A report is answered on a best-effort basis, since one person maintains the project.
 
 Only the latest release receives fixes.
@@ -43,12 +43,16 @@ agent that sets out to take the value. The broker keeps the secret under a diffe
   given through `handout.exe` in environment mode is protected while no program holds it, not while the program runs.
 - **Servers in an AppContainer from each other's atoms.** Servers that run contained share the global atom table of the
   service's window station, so one can read and add the atom names another registers.
-- **A tampered download.** The setup's own checks start from the setup itself. Compare the SHA-256 of `ibb-setup.exe`
-  with the value on the release page before you run it.
+- **A tampered download.** The setup checks the other files against hashes inside its own image, so those checks cannot
+  catch a tampered setup. Before you extract the zip, compare its SHA-256 hash with the value GitHub shows beside it on
+  the release page. That check catches a damaged or swapped download. It does not catch a release replaced by someone
+  who controls the repository.
+- **Use of the SSH key by your own programs.** The key cannot be copied. Still, any program that runs as you can have
+  the service sign a connection to a host pinned in its configuration. Such a program can push to GitHub as you.
 - **Revoking access at the provider.** Uninstalling deletes the local copies. It does not revoke the grants the broker
   held at each provider, such as an OAuth app's access or a deploy key.
 
 ## Prompt injection
 
-The broker does not detect or block prompt injection. It reduces what an injected agent can reach: the agent can still
+The broker does not detect or block prompt injection. It reduces what an injected agent can reach. The agent can still
 ask a connected MCP server to act, but it cannot read the server's credential.
