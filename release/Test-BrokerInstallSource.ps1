@@ -1268,6 +1268,12 @@ Write-Cell 'messages-calls-control' ($ctlBad.Count -eq 2) ($ctlBad -join ' | ')
 Write-Cell 'messages-english-by-default' ((Get-BrokerMessage 'profile.key-missing' 'p' 'k') -ceq "p: the profile does not declare 'k'") (Get-BrokerMessage 'profile.key-missing' 'p' 'k')
 $once = Get-BrokerMessage 'table.mode-unexpected' '{1}' 'x' 'y'
 Write-Cell 'messages-argument-is-not-a-template' ($once -ceq "{1}: 'x' has an unexpected mode 'y'") $once
+# The chain report names the base by the digest the caller gave, which is all the generator knows: it never reads a
+# signature, so its text must not say the base is signed. Its control is the old wording, which the same test refuses.
+$baseText = Get-BrokerMessage 'report.base' 'p' 'd'
+$saysSigned = { param($t) $t -match '(?i)\bsigned\b' }
+Write-Cell 'report-base-claims-no-signature' (-not (& $saysSigned $baseText) -and $baseText.Contains('-FromSourceSha256')) $baseText
+Write-Cell 'report-base-claims-no-signature-control' (& $saysSigned 'BASE: ... (the previous source of the chain, signed);') 'the old wording is caught'
 $msg = $null; try { [void](Get-BrokerMessage 'profile.key-missing' 'p') } catch { $msg = $_.Exception.Message }
 Write-Cell 'messages-wrong-arity-refused' ($null -ne $msg -and $msg -ceq (Get-BrokerMessage 'messages.argument-count' 'profile.key-missing' '2' '1')) "$msg"
 $msg = $null; try { [void](Get-BrokerMessage 'example.no-such-id') } catch { $msg = $_.Exception.Message }

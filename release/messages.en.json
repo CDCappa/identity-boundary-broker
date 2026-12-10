@@ -254,7 +254,7 @@
   "report.header": "Broker install source, {0}, repo {1} at {2}",
   "report.broker": "broker.exe (the installer; its elevated copy must hash the same): {0}",
   "report.handout": "handout.exe (backend add places it beside the relay if the install has none): {0}",
-  "report.base": "BASE: the other backends were copied from {0}, whose SHA256SUMS hashes {1} (the previous source of the chain, signed);",
+  "report.base": "BASE: the other backends were copied from {0}, whose SHA256SUMS hashes {1} (the previous source of the chain, by the digest given to -FromSourceSha256; this script reads no signature);",
   "report.base-judged": "  the copy was judged file by file against those {0} pins. This source is installed only after the previous one is enabled.",
   "report.load": "BROKER LOAD (--check-config over a test root, unelevated): the expected one",
   "report.probe-1": "ROLLBACK ARM PROBE: backend '{0}', it never serves. backend add accepts it",
